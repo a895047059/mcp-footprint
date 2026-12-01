@@ -1,0 +1,62 @@
+{
+  "name": "mcp-footprint",
+  "version": "0.1.0",
+  "description": "Protocol-level MCP server context footprint analyzer: inspect live or static JSON-RPC schemas, count BPE tokens (cl100k_base / o200k_base), detect schema bloat, duplicates & zombie tools, and generate pruning diffs.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yuanqiang Leng",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a895047059/mcp-footprint.git"
+  },
+  "homepage": "https://github.com/a895047059/mcp-footprint#readme",
+  "bugs": {
+    "url": "https://github.com/a895047059/mcp-footprint/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "tokens",
+    "context-window",
+    "tiktoken",
+    "json-rpc",
+    "claude-code",
+    "cursor",
+    "vscode",
+    "codex",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "mcp-footprint": "./dist/bin/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE",
+    "action.yml",
+    "smithery.yaml"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/bin/cli.js",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "js-tiktoken": "^1.0.21",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

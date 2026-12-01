@@ -1,0 +1,193 @@
+name: "MCP Footprint — Context Budget & Schema Bloat Gate"
+description: "Audit MCP server configs and snapshots for BPE token footprint (cl100k_base / o200k_base), schema bloat, duplicate tools, and zombie tools."
+author: "Yuanqiang Leng"
+branding:
+  icon: "layers"
+  color: "green"
+
+inputs:
+  config-path:
+    description: "Optional comma-separated or single MCP config file path"
+    required: false
+    default: ""
+  static-path:
+    description: "Optional static JSON snapshot path (offline mode)"
+    required: false
+    default: ""
+  max-tokens:
+    description: "Maximum allowed MCP context tokens per turn (fails step if exceeded when fail-on-error is true)"
+    required: false
+    default: ""
+  tokenizer:
+    description: "BPE tokenizer encoding (cl100k_base or o200k_base)"
+    required: false
+    default: "cl100k_base"
+  no-probe:
+    description: "Skip live server probing (config discovery & validation only)"
+    required: false
+    default: "false"
+  fail-on-error:
+    description: "Fail the workflow step when budget is exceeded (true/false)"
+    required: false
+    default: "false"
+  comment-pr:
+    description: "Upsert a single <!-- mcp-footprint-report --> comment on pull requests (true/false)"
+    required: false
+    default: "true"
+  markdown-output:
+    description: "Optional path to write the Markdown report"
+    required: false
+    default: ""
+  node-version:
+    description: "Node.js version (>=18)"
+    required: false
+    default: "20"
+  github-token:
+    description: "GitHub token used only when comment-pr is true on pull_request events"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  total-tokens:
+    description: "Total MCP context tokens per turn"
+    value: ${{ steps.run-footprint.outputs.total_tokens }}
+  server-count:
+    description: "Total discovered/inspected MCP server count"
+    value: ${{ steps.run-footprint.outputs.server_count }}
+  tool-count:
+    description: "Total exposed MCP tool count"
+    value: ${{ steps.run-footprint.outputs.tool_count }}
+  diagnostic-count:
+    description: "Total emitted diagnostic count"
+    value: ${{ steps.run-footprint.outputs.diagnostic_count }}
+  passed:
+    description: "Whether the budget gate passed (true/false)"
+    value: ${{ steps.run-footprint.outputs.passed }}
+  report-json:
+    description: "Full JSON footprint report"
+    value: ${{ steps.run-footprint.outputs.report_json }}
+  report-markdown:
+    description: "Markdown footprint report"
+    value: ${{ steps.run-footprint.outputs.report_markdown }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Ensure mcp-footprint is built
+      shell: bash
+      run: |
+        ACTION_DIR="${{ github.action_path }}"
+        if [ ! -f "$ACTION_DIR/dist/bin/cli.js" ] || [ ! -d "$ACTION_DIR/node_modules/js-tiktoken" ]; then
+          npm ci --prefix "$ACTION_DIR" --no-audit --no-fund
+          npm run build --prefix "$ACTION_DIR"
+        fi
+
+    - name: Run mcp-footprint analysis
+      id: run-footprint
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        INPUT_CONFIG_PATH: ${{ inputs.config-path }}
+        INPUT_STATIC_PATH: ${{ inputs.static-path }}
+        INPUT_MAX_TOKENS: ${{ inputs.max-tokens }}
+        INPUT_TOKENIZER: ${{ inputs.tokenizer }}
+        INPUT_NO_PROBE: ${{ inputs.no-probe }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        INPUT_MARKDOWN_OUTPUT: ${{ inputs.markdown-output }}
+      run: |
+        node - <<'EOF'
+        const { execFileSync } = require('node:child_process');
+        const crypto = require('node:crypto');
+        const fs = require('node:fs');
+        const path = require('node:path');
+
+        const cliPath = path.join(process.env.ACTION_DIR, 'dist', 'bin', 'cli.js');
+        const baseArgs = ['--tokenizer', process.env.INPUT_TOKENIZER || 'cl100k_base'];
+        if (process.env.INPUT_STATIC_PATH) {
+          baseArgs.push('--static', process.env.INPUT_STATIC_PATH);
+        } else if (process.env.INPUT_CONFIG_PATH) {
+          baseArgs.push('--config', process.env.INPUT_CONFIG_PATH);
+        }
+        if ((process.env.INPUT_NO_PROBE || '').toLowerCase() === 'true') {
+          baseArgs.push('--no-probe');
+        }
+        if (process.env.INPUT_MAX_TOKENS) {
+          baseArgs.push('--max-tokens', process.env.INPUT_MAX_TOKENS);
+        }
+
+        const runCli = (extra) => {
+          try {
+            return execFileSync(process.execPath, [cliPath, ...baseArgs, ...extra], { encoding: 'utf8' });
+          } catch (err) {
+            if (err && typeof err.stdout === 'string' && err.stdout.trim()) {
+              return err.stdout;
+            }
+            throw err;
+          }
+        };
+
+        const jsonOut = runCli(['--json']);
+        const mdOut = runCli(['--markdown', '--diff']);
+        const report = JSON.parse(jsonOut);
+        const passed = !report.summary.budgetExceeded;
+
+        if (process.env.INPUT_MARKDOWN_OUTPUT) {
+          fs.writeFileSync(process.env.INPUT_MARKDOWN_OUTPUT, mdOut, 'utf8');
+        }
+
+        const delimJson = `EOF_JSON_${crypto.randomBytes(8).toString('hex')}`;
+        const delimMd = `EOF_MD_${crypto.randomBytes(8).toString('hex')}`;
+        const outLines = [
+          `total_tokens=${report.summary.totalTokens}`,
+          `server_count=${report.summary.serverCount}`,
+          `tool_count=${report.summary.totalTools}`,
+          `diagnostic_count=${report.summary.diagnosticCount}`,
+          `passed=${passed}`,
+          `report_json<<${delimJson}`,
+          jsonOut.trimEnd(),
+          delimJson,
+          `report_markdown<<${delimMd}`,
+          mdOut.trimEnd(),
+          delimMd,
+          '',
+        ].join('\n');
+
+        fs.appendFileSync(process.env.GITHUB_OUTPUT, outLines, 'utf8');
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${mdOut}\n`, 'utf8');
+        process.stdout.write(mdOut);
+
+        if ((process.env.INPUT_FAIL_ON_ERROR || '').toLowerCase() === 'true' && !passed) {
+          console.error(`::error::MCP footprint (${report.summary.totalTokens} tokens) exceeded max-tokens (${report.summary.maxTokensBudget}).`);
+          process.exit(1);
+        }
+        EOF
+
+    - name: Upsert PR comment
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      env:
+        REPORT_MD: ${{ steps.run-footprint.outputs.report_markdown }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const marker = "<!-- mcp-footprint-report -->";
+          const body = `${marker}\n${process.env.REPORT_MD || ""}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
