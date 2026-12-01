@@ -1,0 +1,6 @@
+dist/
+dist-tests/
+node_modules/
+*.vsix
+*.tsbuildinfo
+.env*

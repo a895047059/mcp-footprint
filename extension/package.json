@@ -1,0 +1,290 @@
+{
+  "name": "mcp-footprint",
+  "displayName": "MCP Footprint",
+  "description": "Inspect live or static MCP server context footprints, detect schema bloat, duplicate tools & zombie servers, and apply 1-click config pruning diffs.",
+  "version": "0.1.2",
+  "publisher": "nodebudget",
+  "license": "MIT",
+  "author": {
+    "name": "Yuanqiang Leng"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a895047059/mcp-footprint.git"
+  },
+  "homepage": "https://github.com/a895047059/mcp-footprint#readme",
+  "bugs": {
+    "url": "https://github.com/a895047059/mcp-footprint/issues"
+  },
+  "icon": "media/icon.png",
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "tokens",
+    "context-window",
+    "tiktoken",
+    "claude-code",
+    "cursor",
+    "codex"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Static MCP config inspection and offline snapshot analysis work in Restricted Mode; live server probing requires Workspace Trust.",
+      "restrictedConfigurations": [
+        "mcpFootprint.probeMode",
+        "mcpFootprint.autoProbeOnStartup"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Local MCP config discovery and stdio probing require local filesystem access."
+    }
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mcp-footprint",
+          "title": "MCP Footprint",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mcp-footprint": [
+        {
+          "id": "mcpFootprintTree",
+          "name": "Context Footprint",
+          "icon": "media/activity-icon.svg",
+          "contextualTitle": "MCP Footprint"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mcpFootprint.refresh",
+        "title": "MCP Footprint: Refresh Configs",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "mcpFootprint.probeLive",
+        "title": "MCP Footprint: Probe Live Servers",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "mcpFootprint.toggleLiveProbe",
+        "title": "MCP Footprint: Toggle Live Probe Mode",
+        "icon": "$(radio-tower)"
+      },
+      {
+        "command": "mcpFootprint.inspectSnapshot",
+        "title": "MCP Footprint: Inspect Static Snapshot",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "mcpFootprint.applyPruningDiff",
+        "title": "MCP Footprint: Apply Recommended Pruning",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "mcpFootprint.previewPruningDiff",
+        "title": "MCP Footprint: Preview Pruning Diff",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "mcpFootprint.copyPruningDiff",
+        "title": "MCP Footprint: Copy Pruning Diff",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "mcpFootprint.disableTool",
+        "title": "MCP Footprint: Disable Tool",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "mcpFootprint.disableServer",
+        "title": "MCP Footprint: Disable Server",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "mcpFootprint.openConfigLocation",
+        "title": "MCP Footprint: Open Config Location",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "mcpFootprint.exportMarkdown",
+        "title": "MCP Footprint: Export Markdown Report",
+        "icon": "$(markdown)"
+      },
+      {
+        "command": "mcpFootprint.exportJson",
+        "title": "MCP Footprint: Export JSON Report",
+        "icon": "$(json)"
+      },
+      {
+        "command": "mcpFootprint.exportSvgBadge",
+        "title": "MCP Footprint: Export SVG Badge",
+        "icon": "$(tag)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mcpFootprint.refresh",
+          "when": "view == mcpFootprintTree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mcpFootprint.probeLive",
+          "when": "view == mcpFootprintTree",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mcpFootprint.inspectSnapshot",
+          "when": "view == mcpFootprintTree",
+          "group": "navigation@3"
+        },
+        {
+          "command": "mcpFootprint.applyPruningDiff",
+          "when": "view == mcpFootprintTree",
+          "group": "navigation@4"
+        },
+        {
+          "command": "mcpFootprint.previewPruningDiff",
+          "when": "view == mcpFootprintTree",
+          "group": "secondary@1"
+        },
+        {
+          "command": "mcpFootprint.copyPruningDiff",
+          "when": "view == mcpFootprintTree",
+          "group": "secondary@2"
+        },
+        {
+          "command": "mcpFootprint.exportMarkdown",
+          "when": "view == mcpFootprintTree",
+          "group": "secondary@3"
+        },
+        {
+          "command": "mcpFootprint.exportJson",
+          "when": "view == mcpFootprintTree",
+          "group": "secondary@4"
+        },
+        {
+          "command": "mcpFootprint.exportSvgBadge",
+          "when": "view == mcpFootprintTree",
+          "group": "secondary@5"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "mcpFootprint.openConfigLocation",
+          "when": "view == mcpFootprintTree && viewItem =~ /^(mcpServer|prunableServer|diagnostic)/",
+          "group": "inline@1"
+        },
+        {
+          "command": "mcpFootprint.disableServer",
+          "when": "view == mcpFootprintTree && viewItem =~ /^(mcpServer|prunableServer)$/",
+          "group": "inline@2"
+        },
+        {
+          "command": "mcpFootprint.disableTool",
+          "when": "view == mcpFootprintTree && viewItem =~ /^(mcpTool|prunableTool)$/",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "MCP Footprint",
+      "properties": {
+        "mcpFootprint.probeMode": {
+          "type": "string",
+          "enum": [
+            "config-only",
+            "live"
+          ],
+          "default": "config-only",
+          "description": "Default analysis mode on refresh. 'config-only' discovers configs safely without spawning servers; 'live' runs JSON-RPC probing in trusted workspaces."
+        },
+        "mcpFootprint.autoProbeOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically run live JSON-RPC probing on activation when the workspace is trusted."
+        },
+        "mcpFootprint.tokenizer": {
+          "type": "string",
+          "enum": [
+            "cl100k_base",
+            "o200k_base"
+          ],
+          "default": "cl100k_base",
+          "description": "BPE tokenizer used for primary MCP tool schema token counts."
+        },
+        "mcpFootprint.warningThreshold": {
+          "type": "number",
+          "default": 10000,
+          "minimum": 0,
+          "description": "Total token threshold for status bar warning highlighting."
+        },
+        "mcpFootprint.errorThreshold": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 0,
+          "description": "Total token threshold for status bar error highlighting."
+        },
+        "mcpFootprint.maxTokensBudget": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Optional hard token budget (0 disables budget enforcement)."
+        },
+        "mcpFootprint.includeGlobalConfigs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include global client configs (~/.claude.json, ~/.cursor/mcp.json, VS Code User, Claude Desktop, Windsurf, Codex)."
+        },
+        "mcpFootprint.probeTimeoutMs": {
+          "type": "number",
+          "default": 8000,
+          "minimum": 500,
+          "description": "Per-server live JSON-RPC probe timeout in milliseconds."
+        },
+        "mcpFootprint.lookbackDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Lookback window (days) for local numeric session log zombie detection."
+        },
+        "mcpFootprint.staticSnapshotPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a static MCP snapshot JSON file to inspect instead of local configs."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --minify --sourcemap --outfile=dist/extension.js",
+    "build:dev": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --sourcemap --outfile=dist/extension.js",
+    "test": "npm run build && esbuild tests/*.test.ts --bundle --platform=node --format=cjs --external:vscode --outdir=dist-tests && node --test dist-tests/*.test.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies -o mcp-footprint-0.1.2.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.3"
+  }
+}
