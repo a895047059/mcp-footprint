@@ -112,6 +112,33 @@ export function generatePruningDiff(
   };
 }
 
+function applyVscodePatch(
+  existing: Record<string, unknown>,
+  srv: ServerAnalysis,
+  patch: Record<string, unknown>
+): void {
+  const ptr = srv.jsonPointer || '';
+  if (ptr.startsWith('/mcp.servers/')) {
+    const map = (existing['mcp.servers'] as Record<string, unknown>) ?? {};
+    map[srv.name] = { ...(map[srv.name] as object), ...patch };
+    existing['mcp.servers'] = map;
+  } else if (ptr.startsWith('/mcp/servers/')) {
+    const mcp = (existing.mcp as Record<string, unknown>) ?? {};
+    const map = (mcp.servers as Record<string, unknown>) ?? {};
+    map[srv.name] = { ...(map[srv.name] as object), ...patch };
+    mcp.servers = map;
+    existing.mcp = mcp;
+  } else if (ptr.startsWith('/mcpServers/')) {
+    const map = (existing.mcpServers as Record<string, unknown>) ?? {};
+    map[srv.name] = { ...(map[srv.name] as object), ...patch };
+    existing.mcpServers = map;
+  } else {
+    const map = (existing.servers as Record<string, unknown>) ?? {};
+    map[srv.name] = { ...(map[srv.name] as object), ...patch };
+    existing.servers = map;
+  }
+}
+
 function applyServerDisablePatch(
   patchByPath: Record<string, unknown>,
   srv: ServerAnalysis
@@ -142,9 +169,7 @@ function applyServerDisablePatch(
       existing.disabledMcpServers = list;
     }
   } else if (srv.client === 'vscode') {
-    const servers = (existing.servers as Record<string, unknown>) ?? {};
-    servers[srv.name] = { disabled: true };
-    existing.servers = servers;
+    applyVscodePatch(existing, srv, { disabled: true });
   } else {
     const mcpServers = (existing.mcpServers as Record<string, unknown>) ?? {};
     mcpServers[srv.name] = { ...(mcpServers[srv.name] as object), disabled: true };
@@ -173,12 +198,7 @@ function applyToolPrunePatch(
     };
     existing.mcp_servers = mcpServers;
   } else if (srv.client === 'vscode') {
-    const servers = (existing.servers as Record<string, unknown>) ?? {};
-    servers[srv.name] = {
-      ...(servers[srv.name] as object),
-      disabledTools: toolsToPrune,
-    };
-    existing.servers = servers;
+    applyVscodePatch(existing, srv, { disabledTools: toolsToPrune });
   } else {
     const projPath = srv.client === 'claude-code' ? extractClaudeProjectPath(srv.jsonPointer) : undefined;
     if (projPath) {

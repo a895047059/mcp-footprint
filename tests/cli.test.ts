@@ -194,9 +194,95 @@ test('Layer-A compliance: zero /go/, zero rel="sponsored", zero telemetry, bundl
     version: string;
     bin: Record<string, string>;
   };
-  assert.equal(PACKAGE_VERSION, '0.1.2');
+  assert.equal(PACKAGE_VERSION, '0.1.3');
   assert.equal(PACKAGE_VERSION, pkgJson.version);
   assert.equal(pkgJson.bin['mcp-footprint'], 'dist/bin/cli.js');
   const { stdout: verOut } = await execFileAsync(process.execPath, [CLI_PATH, '--version']);
   assert.equal(verOut.trim(), pkgJson.version);
+});
+
+test('T5-03: --mcp stdio framing handles \\n\\n before \\r\\n\\r\\n, Content-Type before Content-Length, and trailing NDJSON without \\n at EOF', async () => {
+  // 1) Content-Length with \n\n pipelined before \r\n\r\n + Content-Type before Content-Length
+  const frame1Body = JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'ping', params: {} });
+  const frame2Body = JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'ping', params: {} });
+  const framedInput =
+    `Content-Length: ${Buffer.byteLength(frame1Body, 'utf8')}\n\n${frame1Body}` +
+    `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(frame2Body, 'utf8')}\r\n\r\n${frame2Body}`;
+
+  const framedOut = await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, '--mcp'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (c: Buffer) => chunks.push(c));
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`Framed --mcp exited ${code}`));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    child.stdin.end(framedInput);
+  });
+
+  const parsedIds = [...framedOut.matchAll(/"id":(\d+)/g)].map((m) => Number(m[1]));
+  assert.deepEqual(parsedIds, [101, 102]);
+
+  // 2) Trailing NDJSON message lacking final newline on stdin EOF
+  const ndjsonOut = await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, '--mcp'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (c: Buffer) => chunks.push(c));
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`NDJSON --mcp exited ${code}`));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 202, method: 'ping', params: {} }));
+  });
+
+  const parsedNdjson = JSON.parse(ndjsonOut.trim()) as { id: number; result: Record<string, unknown> };
+  assert.equal(parsedNdjson.id, 202);
+  assert.deepEqual(parsedNdjson.result, {});
+});
+
+test('T5-R2-01: --mcp returns -32600 Invalid Request for null, [], and 123 without crashing and serves subsequent ping', async () => {
+  const input = [
+    'null',
+    '[]',
+    '123',
+    JSON.stringify({ jsonrpc: '2.0', id: 303, method: 'ping', params: {} }),
+  ].join('\n') + '\n';
+
+  const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, '--mcp'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on('data', (c: Buffer) => outChunks.push(c));
+    child.stderr.on('data', (c: Buffer) => errChunks.push(c));
+    child.on('error', reject);
+    child.on('exit', (exitCode) => {
+      resolve({
+        code: exitCode,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    });
+    child.stdin.end(input);
+  });
+
+  assert.equal(code, 0, `Expected exit 0, got ${code}, stderr: ${stderr}`);
+  assert.equal(stderr.trim(), '');
+
+  const lines = stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { jsonrpc: string; id: number | null; error?: { code: number; message: string }; result?: Record<string, unknown> });
+
+  assert.equal(lines.length, 4);
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(lines[i].jsonrpc, '2.0');
+    assert.equal(lines[i].id, null);
+    assert.equal(lines[i].error?.code, -32600);
+    assert.equal(lines[i].error?.message, 'Invalid Request');
+  }
+  assert.equal(lines[3].id, 303);
+  assert.deepEqual(lines[3].result, {});
 });

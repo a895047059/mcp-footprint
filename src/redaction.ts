@@ -15,6 +15,24 @@ const SECRET_FLAG_NAMES = new Set([
   '--client-secret',
 ]);
 
+const NON_SECRET_FLAG_NAMES = new Set([
+  '--max-tokens',
+  '--token-limit',
+  '--token-budget',
+  '--min-tokens',
+  '--prompt-tokens',
+  '--completion-tokens',
+  '--context-tokens',
+]);
+
+export function isSecretFlagName(flagName: string): boolean {
+  const lower = flagName.trim().toLowerCase();
+  if (!lower.startsWith('-')) return false;
+  if (NON_SECRET_FLAG_NAMES.has(lower)) return false;
+  if (SECRET_FLAG_NAMES.has(lower)) return true;
+  return /(?:token|secret|password|passwd|passphrase|api[-_]?key|apikey|auth|credential)/i.test(lower);
+}
+
 const SECRET_INLINE_REGEXES: RegExp[] = [
   /\b(sk-[A-Za-z0-9_-]{8,})\b/g,
   /\b(ghp_[A-Za-z0-9]{10,})\b/g,
@@ -112,8 +130,11 @@ export function redactSecretPatterns(input: string): string {
 
   // Redact inline CLI secret flags (--token=val, --token val, --api-key=val, --secret=val, --password=val, --auth=val, etc.)
   out = out.replace(
-    /(--(?:[a-z0-9_-]*?(?:token|api[-_]?key|secret|password|passwd|auth|bearer)|key))(=|\s+)(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"',;)}]+))/gi,
+    /(--[a-z0-9_-]*?(?:token|api[-_]?key|apikey|secret|password|passwd|passphrase|auth|bearer|credential)[a-z0-9_-]*|--key)(=|\s+)(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"',;)}]+))/gi,
     (full, flag: string, sep: string, dq?: string, sq?: string, bare?: string) => {
+      if (!isSecretFlagName(flag)) {
+        return full;
+      }
       const val = dq ?? sq ?? bare ?? '';
       if (val === '[REDACTED]' || /^\$\{[^}]+\}$/.test(val.trim())) {
         return full;
@@ -189,21 +210,11 @@ export function sanitizeArgs(args: string[]): string[] {
     if (eqIdx > 0) {
       const flag = arg.slice(0, eqIdx);
       const val = arg.slice(eqIdx + 1);
-      const lowerFlag = flag.toLowerCase();
-      if (
-        SECRET_FLAG_NAMES.has(lowerFlag) ||
-        lowerFlag.includes('token') ||
-        lowerFlag.includes('secret') ||
-        lowerFlag.includes('password') ||
-        lowerFlag.includes('api-key') ||
-        lowerFlag.includes('apikey')
-      ) {
+      if (isSecretFlagName(flag)) {
         out.push(`${flag}=${isEnvPlaceholderOnly(val) ? val : '[REDACTED]'}`);
         continue;
       }
-    }
-
-    if (SECRET_FLAG_NAMES.has(arg.toLowerCase())) {
+    } else if (isSecretFlagName(arg)) {
       out.push(arg);
       redactNext = true;
       continue;

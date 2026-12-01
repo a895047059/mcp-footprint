@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 (2026-12-02)
+
+- Bundles `mcp-footprint@0.1.3` with M5 Tier-5 hardening fixes (redaction of secret paths/values, streaming framed `--mcp` stdio parsing, deterministic diff sorting, and `PROBE_TIMEOUT` / `AUTH_REQUIRED` diagnostic improvements).
+
 ## 0.1.2 (2026-12-01)
 
 - Initial release of **MCP Footprint** for VS Code, Cursor, and Windsurf (OpenVSX).

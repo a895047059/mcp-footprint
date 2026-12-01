@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { discoverConfigs } from '../src/index.js';
+import { redactSecretPatterns, sanitizeArgs } from '../src/redaction.js';
 
 async function withTempWorkspace(fn: (root: string) => Promise<void>): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-fp-disc-'));
@@ -343,4 +344,48 @@ test('redacts -H and -h header flags (space-separated and =) in sanitizedArgs', 
       assert.equal(serialized.includes(secret), false, `Header secret leaked: ${secret}`);
     }
   });
+});
+
+test('T5-08: sanitizeArgs redacts space-separated --*-token / --*-password / --*-api-key flags while preserving --max-tokens / --token-limit', () => {
+  const input = [
+    '--github-token',
+    'ghp_secret_123',
+    '--db-password',
+    'hunter2',
+    '--custom-api-key',
+    'secret_key_val',
+    '--custom-secret=inline_sec',
+    '--max-tokens',
+    '4096',
+    '--token-limit=8192',
+    '--token-budget',
+    '2000',
+  ];
+  assert.deepEqual(sanitizeArgs(input), [
+    '--github-token',
+    '[REDACTED]',
+    '--db-password',
+    '[REDACTED]',
+    '--custom-api-key',
+    '[REDACTED]',
+    '--custom-secret=[REDACTED]',
+    '--max-tokens',
+    '4096',
+    '--token-limit=8192',
+    '--token-budget',
+    '2000',
+  ]);
+});
+
+test('T5-R2-02: redactSecretPatterns redacts --*-credential, --*-passphrase, and mid-flag secret names while preserving --max-tokens', () => {
+  const raw =
+    'cmd --token=x --auth-token secret1 --api-key=secret2 --custom-credential secret3 --vault-passphrase secret4 --token-value=secret5 --max-tokens 4096 --token-limit=8192';
+  const redacted = redactSecretPatterns(raw);
+  assert.equal(
+    redacted,
+    'cmd --token=[REDACTED] --auth-token [REDACTED] --api-key=[REDACTED] --custom-credential [REDACTED] --vault-passphrase [REDACTED] --token-value=[REDACTED] --max-tokens 4096 --token-limit=8192'
+  );
+  for (const leaked of ['secret1', 'secret2', 'secret3', 'secret4', 'secret5']) {
+    assert.equal(redacted.includes(leaked), false, `Secret leaked: ${leaked}`);
+  }
 });

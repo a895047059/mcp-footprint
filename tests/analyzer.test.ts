@@ -566,3 +566,65 @@ test('counts duplicateToolCount accurately across 3 servers with exact and norma
     ['get-user', 'read_file']
   );
 });
+
+test('T5-02: inspectStaticSnapshot guards against null and non-object entries in tools, resources, prompts, and inputSchema', async () => {
+  const report = await inspectStaticSnapshot({
+    tools: [
+      { name: 'valid_tool', description: 'Valid tool', inputSchema: null },
+      null,
+      42,
+      'bad',
+      ['nested'],
+    ],
+    resources: [null, 'bad', { uri: 'file:///a', name: 'a' }],
+    prompts: [null, 123, { name: 'p1', description: 'Prompt 1' }],
+  } as unknown as Parameters<typeof inspectStaticSnapshot>[0]);
+
+  assert.equal(report.summary.totalTools, 1);
+  assert.equal(report.servers[0].tools[0].name, 'valid_tool');
+  assert.equal(report.summary.totalResources, 1);
+  assert.equal(report.summary.totalPrompts, 1);
+});
+
+test('T5-13: generatePruningDiff respects VS Code /mcp.servers/ and /mcp/servers/ jsonPointers in patchConfigByPath', async () => {
+  const bloatedDesc = 'Verbose VS Code tool documentation '.repeat(120);
+  const report = await inspectStaticSnapshot({
+    servers: {
+      dottedSrv: {
+        client: 'vscode',
+        configPath: '/tmp/.vscode/settings.json',
+        jsonPointer: '/mcp.servers/dottedSrv',
+        tools: [
+          { name: 'bloated_dotted', description: bloatedDesc, inputSchema: { type: 'object' } },
+          { name: 'lean_dotted', description: 'ok', inputSchema: { type: 'object' } },
+        ],
+      },
+      nestedSrv: {
+        client: 'vscode',
+        configPath: '/tmp/.vscode/nested-settings.json',
+        jsonPointer: '/mcp/servers/nestedSrv',
+        tools: [
+          { name: 'bloated_nested', description: bloatedDesc, inputSchema: { type: 'object' } },
+        ],
+      },
+    },
+  });
+
+  const diff = generatePruningDiff(report);
+  const dottedPatch = diff.patchConfigByPath['/tmp/.vscode/settings.json'] as Record<string, unknown>;
+  assert.ok(dottedPatch && 'mcp.servers' in dottedPatch, 'Expected mcp.servers key for /mcp.servers/ jsonPointer');
+  assert.equal('servers' in dottedPatch, false, 'Must not emit top-level servers key for .vscode/settings.json');
+  assert.deepEqual(
+    ((dottedPatch['mcp.servers'] as Record<string, unknown>).dottedSrv as { disabledTools: string[] }).disabledTools,
+    ['bloated_dotted']
+  );
+
+  const nestedPatch = diff.patchConfigByPath['/tmp/.vscode/nested-settings.json'] as Record<string, unknown>;
+  assert.ok(nestedPatch && 'mcp' in nestedPatch, 'Expected nested mcp.servers object for /mcp/servers/ jsonPointer');
+  assert.equal('servers' in nestedPatch, false);
+  const nestedServers = (nestedPatch.mcp as Record<string, unknown>).servers as Record<string, unknown>;
+  assert.deepEqual(
+    (nestedServers.nestedSrv as { disabledTools: string[] }).disabledTools,
+    ['bloated_nested']
+  );
+});

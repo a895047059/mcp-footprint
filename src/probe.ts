@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { redactSecretPatterns, resolveTemplateValue } from './redaction.js';
 import type { RuntimeProbeSpec } from './discovery.js';
 import type {
@@ -189,7 +190,9 @@ async function paginateList<T>(
     const batch = res[resultKey];
     if (Array.isArray(batch)) {
       for (const entry of batch) {
-        items.push(entry as T);
+        if (isPlainObject(entry)) {
+          items.push(entry as T);
+        }
       }
     }
 
@@ -321,6 +324,8 @@ async function probeStdio(
     let stdoutPollutionCount = 0;
     let stderrBuf = '';
     let stdoutBuffer = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let nextId = 1;
     let cleanedUp = false;
 
@@ -396,7 +401,7 @@ async function probeStdio(
 
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderrBuf.length < STDERR_LIMIT_BYTES) {
-        stderrBuf += chunk.toString('utf8').slice(0, STDERR_LIMIT_BYTES - stderrBuf.length);
+        stderrBuf += stderrDecoder.write(chunk).slice(0, STDERR_LIMIT_BYTES - stderrBuf.length);
       }
     });
 
@@ -414,7 +419,7 @@ async function probeStdio(
     });
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8');
+      stdoutBuffer += stdoutDecoder.write(chunk);
       let nlIdx: number;
       while ((nlIdx = stdoutBuffer.indexOf('\n')) !== -1) {
         const line = stdoutBuffer.slice(0, nlIdx).replace(/\r$/, '').trim();

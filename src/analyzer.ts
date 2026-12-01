@@ -30,7 +30,7 @@ import type {
   ToolDefinition,
 } from './types.js';
 
-export const PACKAGE_VERSION = '0.1.2';
+export const PACKAGE_VERSION = '0.1.3';
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -42,11 +42,15 @@ function buildToolAnalyses(
   tokenizer: TokenizerName,
   sessionIndex: SessionCallIndex
 ): ToolAnalysis[] {
-  return tools.map((tool) => {
+  return tools.filter(isPlainObject).map((tool) => {
     const name = typeof tool.name === 'string' && tool.name ? tool.name : 'unnamed_tool';
     const description = typeof tool.description === 'string' ? tool.description : '';
-    const { breakdown, schemaBytes } = countToolTokens({ ...tool, name, description }, tokenizer);
-    const complexity = inspectSchemaComplexity(tool.inputSchema ?? {});
+    const inputSchema = isPlainObject(tool.inputSchema) ? tool.inputSchema : {};
+    const { breakdown, schemaBytes } = countToolTokens(
+      { ...tool, name, description, inputSchema },
+      tokenizer
+    );
+    const complexity = inspectSchemaComplexity(inputSchema);
     const callCount = lookupToolCallCount(sessionIndex, serverName, name);
 
     return {
@@ -215,12 +219,16 @@ function normalizeStaticInput(
         jsonPointer: '/result/tools',
         keyPath: 'result.tools',
         instructions: typeof r.instructions === 'string' ? r.instructions : undefined,
-        tools: r.tools as ToolDefinition[],
-        resources: Array.isArray(r.resources) ? (r.resources as ResourceDefinition[]) : [],
-        resourceTemplates: Array.isArray(r.resourceTemplates)
-          ? (r.resourceTemplates as ResourceTemplateDefinition[])
+        tools: (r.tools as unknown[]).filter(isPlainObject) as unknown as ToolDefinition[],
+        resources: Array.isArray(r.resources)
+          ? (r.resources.filter(isPlainObject) as unknown as ResourceDefinition[])
           : [],
-        prompts: Array.isArray(r.prompts) ? (r.prompts as PromptDefinition[]) : [],
+        resourceTemplates: Array.isArray(r.resourceTemplates)
+          ? (r.resourceTemplates.filter(isPlainObject) as unknown as ResourceTemplateDefinition[])
+          : [],
+        prompts: Array.isArray(r.prompts)
+          ? (r.prompts.filter(isPlainObject) as unknown as PromptDefinition[])
+          : [],
       },
     ];
   }
@@ -235,14 +243,16 @@ function normalizeStaticInput(
         jsonPointer: '/tools',
         keyPath: 'tools',
         instructions: typeof rawInput.instructions === 'string' ? rawInput.instructions : undefined,
-        tools: rawInput.tools as ToolDefinition[],
+        tools: rawInput.tools.filter(isPlainObject) as unknown as ToolDefinition[],
         resources: Array.isArray(rawInput.resources)
-          ? (rawInput.resources as ResourceDefinition[])
+          ? (rawInput.resources.filter(isPlainObject) as unknown as ResourceDefinition[])
           : [],
         resourceTemplates: Array.isArray(rawInput.resourceTemplates)
-          ? (rawInput.resourceTemplates as ResourceTemplateDefinition[])
+          ? (rawInput.resourceTemplates.filter(isPlainObject) as unknown as ResourceTemplateDefinition[])
           : [],
-        prompts: Array.isArray(rawInput.prompts) ? (rawInput.prompts as PromptDefinition[]) : [],
+        prompts: Array.isArray(rawInput.prompts)
+          ? (rawInput.prompts.filter(isPlainObject) as unknown as PromptDefinition[])
+          : [],
       },
     ];
   }
@@ -261,10 +271,12 @@ function normalizeStaticInput(
         jsonPointer: srv.jsonPointer ?? `/servers/${escaped}`,
         keyPath: srv.keyPath ?? `servers.${name}`,
         instructions: typeof srv.instructions === 'string' ? srv.instructions : undefined,
-        tools: Array.isArray(srv.tools) ? srv.tools : [],
-        resources: Array.isArray(srv.resources) ? srv.resources : [],
-        resourceTemplates: Array.isArray(srv.resourceTemplates) ? srv.resourceTemplates : [],
-        prompts: Array.isArray(srv.prompts) ? srv.prompts : [],
+        tools: Array.isArray(srv.tools) ? srv.tools.filter(isPlainObject) : [],
+        resources: Array.isArray(srv.resources) ? srv.resources.filter(isPlainObject) : [],
+        resourceTemplates: Array.isArray(srv.resourceTemplates)
+          ? srv.resourceTemplates.filter(isPlainObject)
+          : [],
+        prompts: Array.isArray(srv.prompts) ? srv.prompts.filter(isPlainObject) : [],
       });
     }
     return out;
@@ -282,10 +294,12 @@ function normalizeStaticInput(
         jsonPointer: srv.jsonPointer ?? `/snapshots/${idx}`,
         keyPath: srv.keyPath ?? `snapshots.${idx}`,
         instructions: typeof srv.instructions === 'string' ? srv.instructions : undefined,
-        tools: Array.isArray(srv.tools) ? srv.tools : [],
-        resources: Array.isArray(srv.resources) ? srv.resources : [],
-        resourceTemplates: Array.isArray(srv.resourceTemplates) ? srv.resourceTemplates : [],
-        prompts: Array.isArray(srv.prompts) ? srv.prompts : [],
+        tools: Array.isArray(srv.tools) ? srv.tools.filter(isPlainObject) : [],
+        resources: Array.isArray(srv.resources) ? srv.resources.filter(isPlainObject) : [],
+        resourceTemplates: Array.isArray(srv.resourceTemplates)
+          ? srv.resourceTemplates.filter(isPlainObject)
+          : [],
+        prompts: Array.isArray(srv.prompts) ? srv.prompts.filter(isPlainObject) : [],
       };
     });
   }

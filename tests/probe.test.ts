@@ -451,3 +451,76 @@ process.exit(1);
     }
   });
 });
+
+test('T5-02 & T5-07: live stdio probe handles null tool entries and multi-byte UTF-8 CJK/emoji split across stdout chunks', async () => {
+  await withTempDir(async (dir) => {
+    const splitServer = path.join(dir, 'split-utf8-null-server.mjs');
+    await fs.writeFile(
+      splitServer,
+      `
+let buf = '';
+process.stdin.on('data', (c) => {
+  buf += c.toString('utf8');
+  let nl;
+  while ((nl = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const req = JSON.parse(line);
+    if (req.id === undefined) continue;
+    if (req.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');
+    } else if (req.method === 'tools/list') {
+      const payload = Buffer.from(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          tools: [
+            { name: 'utf8_tool', description: '中文测试🚀', inputSchema: null },
+            null,
+            'bad_entry',
+          ],
+        },
+      }) + '\\n', 'utf8');
+      const rocketIdx = payload.indexOf(Buffer.from('🚀', 'utf8'));
+      const splitAt = rocketIdx + 2; // Split inside 4-byte UTF-8 emoji sequence
+      process.stdout.write(payload.subarray(0, splitAt));
+      setTimeout(() => process.stdout.write(payload.subarray(splitAt)), 25);
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
+    }
+  }
+});
+`,
+      'utf8'
+    );
+
+    const cfgPath = path.join(dir, 'mcp.json');
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        mcpServers: {
+          utf8_null_srv: {
+            command: process.execPath,
+            args: [splitServer],
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    const report = await analyzeFootprint({
+      configPaths: [cfgPath],
+      includeGlobal: false,
+      timeoutMs: 5000,
+    });
+
+    const srv = report.servers[0];
+    assert.equal(srv.status, 'probed');
+    assert.equal(srv.toolCount, 1);
+    assert.equal(srv.tools[0].name, 'utf8_tool');
+    // '中文测试🚀' is 6 UTF-16 code units (4 CJK + 2 surrogate pair) without U+FFFD corruption (which would be 7)
+    assert.equal(srv.tools[0].descriptionChars, '中文测试🚀'.length);
+    assert.equal(JSON.stringify(report).includes('\uFFFD'), false, 'Detected UTF-8 replacement character \\uFFFD');
+  });
+});

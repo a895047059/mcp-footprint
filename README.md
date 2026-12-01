@@ -66,7 +66,7 @@ npx mcp-footprint --svg-badge --output mcp-footprint.svg
 ## GitHub Action (`action.yml`)
 
 ```yaml
-- uses: a895047059/mcp-footprint@v0.1.2
+- uses: a895047059/mcp-footprint@v0.1.3
   with:
     static-path: .mcp/snapshot.json
     max-tokens: "8000"
@@ -97,6 +97,12 @@ const svg = generateSvgBadge(report);
 ## Read-Only MCP Server Mode (`--mcp`)
 
 `mcp-footprint --mcp` exposes three minimal read-only tools (`inspect_mcp_snapshot`, `analyze_mcp_config`, `diff_mcp_budget`) over stdio JSON-RPC 2.0 (`2025-03-26`).
+
+## Related NodeBudget Resources
+
+- [Interactive MCP Token Overhead Calculator](https://nodebudget.dev/tools/mcp-token-overhead-calculator/) — Estimate monthly JSON schema token burn across attached MCP servers and model LiteLLM + Progressive MCP Gateway savings.
+- [LiteLLM + MCP Gateway Token Reduction Guide](https://nodebudget.dev/guides/litellm-mcp-gateway-vps-cut-agent-token-bills/) — Engineering guide for cutting agent schema overhead with self-hosted LiteLLM Proxy and progressive tool loading.
+- [NodeBudget Open Coding-Agent & MCP TCO Benchmark Datasets](https://nodebudget.dev/datasets/) — CC BY 4.0 datasets covering MCP schema overhead, coding-agent TCO, and self-hosted AI infrastructure benchmarks.
 
 ## License
 

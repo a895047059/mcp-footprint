@@ -49,6 +49,14 @@ export const MCP_SERVER_TOOLS = [
 ] as const;
 
 export async function handleMcpRequest(req: RpcRequest): Promise<Record<string, unknown> | null> {
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request' },
+    };
+  }
+
   const method = req.method;
   const id = req.id;
 
@@ -214,9 +222,20 @@ export async function serveMcpStdio(): Promise<void> {
       });
       return;
     }
-    const reply = await handleMcpRequest(parsed);
-    if (reply) {
-      writeResponse(reply);
+    try {
+      const reply = await handleMcpRequest(parsed);
+      if (reply) {
+        writeResponse(reply);
+      }
+    } catch {
+      writeResponse({
+        jsonrpc: '2.0',
+        id:
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'id' in parsed
+            ? (parsed.id ?? null)
+            : null,
+        error: { code: -32603, message: 'Internal error' },
+      });
     }
   };
 
@@ -224,22 +243,35 @@ export async function serveMcpStdio(): Promise<void> {
 
   const drainBuffer = () => {
     while (buffer.length > 0) {
-      const asStr = buffer.toString('utf8');
-      if (asStr.startsWith('Content-Length:')) {
-        useContentLength = true;
-        const headerEnd = buffer.indexOf('\r\n\r\n');
-        const sepLen = headerEnd !== -1 ? 4 : 2;
-        const altEnd = headerEnd !== -1 ? headerEnd : buffer.indexOf('\n\n');
-        if (altEnd === -1) return;
+      while (buffer.length > 0 && (buffer[0] === 0x0d || buffer[0] === 0x0a)) {
+        buffer = buffer.slice(1);
+      }
+      if (buffer.length === 0) return;
 
-        const headerStr = buffer.slice(0, altEnd).toString('utf8');
-        const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
+      const headPrefix = buffer.slice(0, Math.min(buffer.length, 64)).toString('utf8');
+      if (useContentLength || /^(?:Content-Length|Content-Type)\s*:/i.test(headPrefix)) {
+        useContentLength = true;
+        const crlfIdx = buffer.indexOf('\r\n\r\n');
+        const lfIdx = buffer.indexOf('\n\n');
+        let headerEnd = -1;
+        let sepLen = 0;
+        if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+          headerEnd = crlfIdx;
+          sepLen = 4;
+        } else if (lfIdx !== -1) {
+          headerEnd = lfIdx;
+          sepLen = 2;
+        }
+        if (headerEnd === -1) return;
+
+        const headerStr = buffer.slice(0, headerEnd).toString('utf8');
+        const match = /(?:^|\r?\n)Content-Length:\s*(\d+)/i.exec(headerStr);
         if (!match) {
-          buffer = buffer.slice(altEnd + sepLen);
+          buffer = buffer.slice(headerEnd + sepLen);
           continue;
         }
         const contentLen = Number.parseInt(match[1], 10);
-        const bodyStart = altEnd + sepLen;
+        const bodyStart = headerEnd + sepLen;
         if (buffer.length < bodyStart + contentLen) return;
 
         const body = buffer.slice(bodyStart, bodyStart + contentLen).toString('utf8');
@@ -263,6 +295,13 @@ export async function serveMcpStdio(): Promise<void> {
       drainBuffer();
     });
     process.stdin.on('end', () => {
+      if (!useContentLength) {
+        const trailing = buffer.toString('utf8').replace(/\r$/, '').trim();
+        buffer = Buffer.alloc(0);
+        if (trailing) {
+          chain = chain.then(() => processMessage(trailing));
+        }
+      }
       chain.finally(() => resolve());
     });
     process.stdin.resume();

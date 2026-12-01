@@ -170,7 +170,7 @@ test('planPruningDiffEdits batches multiple claude-code project zombie servers w
     );
 
     const mockReport: FootprintReport = {
-      version: '0.1.2',
+      version: '0.1.3',
       tokenizer: 'cl100k_base',
       mode: 'live',
       generatedAt: new Date().toISOString(),
@@ -533,7 +533,7 @@ test('planPruningDiffEdits disables all flagged multi-project same-name ZOMBIE_S
     });
 
     const baseReport: FootprintReport = {
-      version: '0.1.2',
+      version: '0.1.3',
       tokenizer: 'cl100k_base',
       mode: 'live',
       generatedAt: new Date().toISOString(),
