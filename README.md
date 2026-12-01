@@ -66,7 +66,7 @@ npx mcp-footprint --svg-badge --output mcp-footprint.svg
 ## GitHub Action (`action.yml`)
 
 ```yaml
-- uses: a895047059/mcp-footprint@v0.1.0
+- uses: a895047059/mcp-footprint@v0.1.2
   with:
     static-path: .mcp/snapshot.json
     max-tokens: "8000"
