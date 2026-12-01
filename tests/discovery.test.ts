@@ -269,3 +269,78 @@ test('emits CONFIG_PARSE_ERROR when explicit --config path does not exist', asyn
     assert.ok(res.diagnostics[0].message.includes('not found'));
   });
 });
+
+test('redacts -H and -h header flags (space-separated and =) in sanitizedArgs', async () => {
+  await withTempWorkspace(async (root) => {
+    const cfgPath = path.join(root, 'mcp-remote.json');
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        mcpServers: {
+          remoteSpaceEq: {
+            command: 'npx',
+            args: [
+              '-y',
+              'mcp-remote',
+              'https://example.com/mcp',
+              '-H',
+              'X-Api-Key: leakMe999',
+              '-h=X-Lower: leakLower888',
+            ],
+          },
+          remoteMixed: {
+            command: 'npx',
+            args: [
+              '-y',
+              'mcp-remote',
+              'https://example.com/mcp2',
+              '-H=X-Eq-Key: leakEq777',
+              '-h',
+              'X-Space-Lower: leakSpace666',
+              '-H',
+              '${MY_DYNAMIC_HEADER}',
+            ],
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    const res = await discoverConfigs({
+      cwd: root,
+      configPaths: [cfgPath],
+      includeGlobal: false,
+      env: {},
+    });
+
+    assert.equal(res.diagnostics.length, 0);
+    assert.equal(res.servers.length, 2);
+
+    const s1 = res.servers.find((s) => s.name === 'remoteSpaceEq')!;
+    assert.deepEqual(s1.sanitizedArgs, [
+      '-y',
+      'mcp-remote',
+      'https://example.com/mcp',
+      '-H',
+      '[REDACTED]',
+      '-h=[REDACTED]',
+    ]);
+
+    const s2 = res.servers.find((s) => s.name === 'remoteMixed')!;
+    assert.deepEqual(s2.sanitizedArgs, [
+      '-y',
+      'mcp-remote',
+      'https://example.com/mcp2',
+      '-H=[REDACTED]',
+      '-h',
+      '[REDACTED]',
+      '-H',
+      '${MY_DYNAMIC_HEADER}',
+    ]);
+
+    const serialized = JSON.stringify(res);
+    for (const secret of ['leakMe999', 'leakLower888', 'leakEq777', 'leakSpace666']) {
+      assert.equal(serialized.includes(secret), false, `Header secret leaked: ${secret}`);
+    }
+  });
+});

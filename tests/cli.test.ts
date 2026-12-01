@@ -194,6 +194,7 @@ test('Layer-A compliance: zero /go/, zero rel="sponsored", zero telemetry, bundl
     version: string;
     bin: Record<string, string>;
   };
+  assert.equal(PACKAGE_VERSION, '0.1.2');
   assert.equal(PACKAGE_VERSION, pkgJson.version);
   assert.equal(pkgJson.bin['mcp-footprint'], 'dist/bin/cli.js');
   const { stdout: verOut } = await execFileAsync(process.execPath, [CLI_PATH, '--version']);

@@ -1,6 +1,6 @@
 {
   "name": "mcp-footprint",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Protocol-level MCP server context footprint analyzer: inspect live or static JSON-RPC schemas, count BPE tokens (cl100k_base / o200k_base), detect schema bloat, duplicates & zombie tools, and generate pruning diffs.",
   "type": "module",
   "license": "MIT",

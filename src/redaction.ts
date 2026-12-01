@@ -10,7 +10,7 @@ const SECRET_FLAG_NAMES = new Set([
   '--bearer',
   '--key',
   '--header',
-  '-H',
+  '-h',
   '--access-token',
   '--client-secret',
 ]);

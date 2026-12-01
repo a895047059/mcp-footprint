@@ -277,6 +277,7 @@ test('generatePruningDiff & computePotentialSavings retain 1 canonical copy per 
   const expectedBetaSavings = betaTie.tools.reduce((sum, t) => sum + t.tokens.primary, 0);
 
   assert.equal(reportTie.summary.potentialSavingsTokens, expectedBetaSavings);
+  assert.equal(reportTie.summary.duplicateToolCount, 2);
   const diffTie = generatePruningDiff(reportTie);
   assert.equal(diffTie.estimatedTokensSaved, expectedBetaSavings);
   assert.equal(diffTie.toolsToDisableByServer['/tmp/mcp.json#/servers/alpha'], undefined);
@@ -505,4 +506,63 @@ test('session-logs adversarial: malformed JSONL, oversized input ignored, dot/sp
     assert.ok(report.diagnostics.some((d) => d.ruleId === 'ZOMBIE_SERVER' && d.serverName === 'ghost server'));
     assert.equal(JSON.stringify(report).includes(secretMarker), false);
   });
+});
+
+test('counts duplicateToolCount accurately across 3 servers with exact and normalized collisions', async () => {
+  const report = await inspectStaticSnapshot({
+    servers: {
+      alpha: {
+        client: 'cursor',
+        configPath: '/tmp/mcp3.json',
+        tools: [
+          { name: 'read_file', description: 'Read file contents.', inputSchema: { type: 'object' } },
+          { name: 'get_user', description: 'Get user profile.', inputSchema: { type: 'object' } },
+          { name: 'alpha_only', description: 'Alpha exclusive tool.', inputSchema: { type: 'object' } },
+        ],
+      },
+      beta: {
+        client: 'cursor',
+        configPath: '/tmp/mcp3.json',
+        tools: [
+          { name: 'read_file', description: 'Read file contents from beta.', inputSchema: { type: 'object' } },
+          { name: 'get-user', description: 'Get user profile from beta.', inputSchema: { type: 'object' } },
+        ],
+      },
+      gamma: {
+        client: 'cursor',
+        configPath: '/tmp/mcp3.json',
+        tools: [
+          { name: 'read_file', description: 'Read file contents from gamma.', inputSchema: { type: 'object' } },
+          { name: 'get-user', description: 'Get user profile from gamma.', inputSchema: { type: 'object' } },
+        ],
+      },
+    },
+  });
+
+  const beta = report.servers.find((s) => s.name === 'beta')!;
+  const gamma = report.servers.find((s) => s.name === 'gamma')!;
+  const expectedSaved =
+    beta.tools.reduce((sum, t) => sum + t.tokens.primary, 0) +
+    gamma.tools.reduce((sum, t) => sum + t.tokens.primary, 0);
+
+  // 2 redundant read_file copies (beta, gamma) + 2 redundant get_user/get-user copies (beta, gamma) = 4
+  assert.equal(report.summary.duplicateToolCount, 4);
+  assert.equal(report.summary.potentialSavingsTokens, expectedSaved);
+
+  // No (serverName, toolName) pair should receive duplicate DUPLICATE_TOOL diagnostics
+  const dupDiags = report.diagnostics.filter((d) => d.ruleId === 'DUPLICATE_TOOL');
+  const dupPairs = dupDiags.map((d) => `${d.serverName}::${d.toolName}`);
+  assert.equal(new Set(dupPairs).size, dupPairs.length);
+
+  const diff = generatePruningDiff(report);
+  assert.equal(diff.estimatedTokensSaved, expectedSaved);
+  assert.equal(diff.toolsToDisableByServer['/tmp/mcp3.json#/servers/alpha'], undefined);
+  assert.deepEqual(
+    diff.toolsToDisableByServer['/tmp/mcp3.json#/servers/beta'].tools.sort(),
+    ['get-user', 'read_file']
+  );
+  assert.deepEqual(
+    diff.toolsToDisableByServer['/tmp/mcp3.json#/servers/gamma'].tools.sort(),
+    ['get-user', 'read_file']
+  );
 });

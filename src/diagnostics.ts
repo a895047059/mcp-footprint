@@ -308,6 +308,7 @@ export function evaluateDiagnostics(params: {
 
   // 4. DUPLICATE_TOOL (exact & normalized collisions)
   const duplicatePairsReported = new Set<string>();
+  const exactDuplicatePairs = new Set<string>();
   let duplicateToolCount = 0;
 
   for (const [toolName, entries] of exactMap.entries()) {
@@ -329,6 +330,7 @@ export function evaluateDiagnostics(params: {
       const dedupKey = `exact:${selfKey}:${toolName}`;
       if (duplicatePairsReported.has(dedupKey)) continue;
       duplicatePairsReported.add(dedupKey);
+      exactDuplicatePairs.add(`${selfKey}::${toolName}`);
 
       const isCrossServer = distinctInstances.size >= 2;
       diagnostics.push({
@@ -355,16 +357,20 @@ export function evaluateDiagnostics(params: {
     const distinctInstances = new Set(entries.map((e) => makeServerInstanceKey(e.server)));
     if (distinctExactNames.size < 2 || distinctInstances.size < 2) continue;
 
+    // Each exact-name subgroup's (n_i - 1) duplicates were counted in exactMap;
+    // normMap adds only the (m - 1) collisions across distinct exact spellings.
+    duplicateToolCount += distinctExactNames.size - 1;
+
     for (const { server, tool } of entries) {
       const selfKey = makeServerInstanceKey(server);
       const others = entries
         .filter((e) => makeServerInstanceKey(e.server) !== selfKey)
         .map((e) => `${e.server.name}:${e.tool.name}`);
       tool.duplicateOf = Array.from(new Set([...(tool.duplicateOf ?? []), ...others]));
+      if (exactDuplicatePairs.has(`${selfKey}::${tool.name}`)) continue;
       const dedupKey = `norm:${selfKey}:${tool.name}`;
       if (duplicatePairsReported.has(dedupKey)) continue;
       duplicatePairsReported.add(dedupKey);
-      duplicateToolCount += 1;
 
       diagnostics.push({
         severity: 'warning',
