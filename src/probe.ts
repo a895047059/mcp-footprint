@@ -373,8 +373,9 @@ async function probeStdio(
         entry.reject(err);
       }
       pending.clear();
-      const stderrNote = stderrBuf.trim()
-        ? ` | stderr: ${redactSecretPatterns(stderrBuf.trim().slice(0, 300))}`
+      const stderrRedacted = stderrBuf.trim() ? redactSecretPatterns(stderrBuf.trim()) : '';
+      const stderrNote = stderrRedacted
+        ? ` | stderr: ${stderrRedacted.slice(0, 300)}`
         : '';
       resolve({
         ok: false,

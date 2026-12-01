@@ -1,11 +1,11 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { parse as parseJsonc, printParseErrorCode, type ParseError } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
 import {
   buildJsonPointer,
   findUnexpandedPlaceholders,
+  redactSecretPatterns,
   sanitizeArgs,
   sanitizeUrl,
 } from './redaction.js';
@@ -47,6 +47,101 @@ interface CandidateFile {
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function parseJsoncText(raw: string): { value?: unknown; error?: string } {
+  const input = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const out: string[] = [];
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // String literal
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      let escaped = false;
+      while (i < len) {
+        const c = input[i];
+        i += 1;
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === '"') {
+          break;
+        }
+      }
+      out.push(input.slice(start, i));
+      continue;
+    }
+
+    // Line comment // ...
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 2;
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment /* ... */
+    if (ch === '/' && input[i + 1] === '*') {
+      const closeIdx = input.indexOf('*/', i + 2);
+      if (closeIdx === -1) {
+        return { error: `JSON/JSONC parse error (UnexpectedEndOfComment at offset ${i})` };
+      }
+      out.push(input.slice(i, closeIdx + 2).replace(/[^\r\n]/g, ' '));
+      i = closeIdx + 2;
+      continue;
+    }
+
+    // Trailing comma check: comma followed only by whitespace/comments then } or ]
+    if (ch === ',') {
+      let j = i + 1;
+      let trailing = false;
+      while (j < len) {
+        const next = input[j];
+        if (next === ' ' || next === '\t' || next === '\n' || next === '\r') {
+          j += 1;
+          continue;
+        }
+        if (next === '/' && input[j + 1] === '/') {
+          j += 2;
+          while (j < len && input[j] !== '\n' && input[j] !== '\r') j += 1;
+          continue;
+        }
+        if (next === '/' && input[j + 1] === '*') {
+          const closeIdx = input.indexOf('*/', j + 2);
+          if (closeIdx === -1) {
+            return { error: `JSON/JSONC parse error (UnexpectedEndOfComment at offset ${j})` };
+          }
+          j = closeIdx + 2;
+          continue;
+        }
+        if (next === '}' || next === ']') {
+          trailing = true;
+        }
+        break;
+      }
+      if (trailing) {
+        i += 1;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  try {
+    const value = JSON.parse(out.join('')) as unknown;
+    return { value };
+  } catch (err) {
+    return { error: `JSON/JSONC parse error (${(err as Error).message})` };
+  }
 }
 
 function toStringArray(val: unknown): string[] | undefined {
@@ -434,16 +529,19 @@ export async function discoverConfigsWithRuntime(
       rawContent = await fs.readFile(candidate.path, 'utf8');
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
+      const isMissing = code === 'ENOENT' || code === 'ENOTDIR';
+      if (isMissing && candidate.scope !== 'custom') {
         continue;
       }
-      const msg = `Failed to read config file: ${(err as Error).message}`;
+      const msg = isMissing
+        ? `Explicit config file not found: ${candidate.path}`
+        : `Failed to read config file: ${redactSecretPatterns((err as Error).message)}`;
       configs.push({
         path: candidate.path,
         client: candidate.client,
         scope: candidate.scope,
         format: candidate.format,
-        exists: true,
+        exists: !isMissing,
         serverCount: 0,
         parseError: msg,
       });
@@ -467,19 +565,13 @@ export async function discoverConfigsWithRuntime(
       try {
         parsed = parseToml(rawContent);
       } catch (err) {
-        parseError = `TOML parse error: ${(err as Error).message}`;
+        parseError = `TOML parse error: ${redactSecretPatterns((err as Error).message)}`;
       }
     } else {
-      const errors: ParseError[] = [];
-      parsed = parseJsonc(rawContent, errors, {
-        allowTrailingComma: true,
-        disallowComments: false,
-      });
-      if (errors.length > 0 || !isPlainObject(parsed)) {
-        const first = errors[0];
-        parseError = first
-          ? `JSON/JSONC parse error (${printParseErrorCode(first.error)} at offset ${first.offset})`
-          : 'Config root must be a JSON object';
+      const jsoncRes = parseJsoncText(rawContent);
+      parsed = jsoncRes.value;
+      if (jsoncRes.error || !isPlainObject(parsed)) {
+        parseError = jsoncRes.error ?? 'Config root must be a JSON object';
       }
     }
 

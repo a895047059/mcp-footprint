@@ -1,4 +1,21 @@
+import { findRedundantDuplicateToolKeys } from './diagnostics.js';
+import { makeServerInstanceKey } from './discovery.js';
 import type { FootprintReport, PruneOptions, PruningDiff, ServerAnalysis } from './types.js';
+
+function formatTomlKey(key: string): string {
+  if (/^[A-Za-z0-9_-]+$/.test(key)) {
+    return key;
+  }
+  const escaped = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+function extractClaudeProjectPath(jsonPointer: string): string | undefined {
+  if (!jsonPointer.startsWith('/projects/')) return undefined;
+  const parts = jsonPointer.slice(1).split('/');
+  if (parts.length < 4 || parts[0] !== 'projects') return undefined;
+  return parts[1].replace(/~1/g, '/').replace(/~0/g, '~');
+}
 
 export function generatePruningDiff(
   report: FootprintReport,
@@ -14,9 +31,14 @@ export function generatePruningDiff(
 
   const zombieServerKeys = new Set<string>();
   const diagByServerTool = new Map<string, string[]>();
+  const redundantDupKeys = findRedundantDuplicateToolKeys(report.servers, report.diagnostics);
 
   for (const d of report.diagnostics) {
-    const srvKey = `${d.configPath}#${d.serverName}`;
+    const srvKey = makeServerInstanceKey({
+      configPath: d.configPath,
+      jsonPointer: d.jsonPointer,
+      name: d.serverName,
+    });
     if (d.ruleId === 'ZOMBIE_SERVER') {
       zombieServerKeys.add(srvKey);
     }
@@ -32,7 +54,7 @@ export function generatePruningDiff(
 
   for (const srv of report.servers) {
     if (srv.status !== 'probed' && srv.status !== 'static') continue;
-    const srvKey = `${srv.configPath}#${srv.name}`;
+    const srvKey = makeServerInstanceKey(srv);
 
     if (zombieServerKeys.has(srvKey)) {
       serversToDisable.push({
@@ -51,9 +73,11 @@ export function generatePruningDiff(
     let toolTokensSaved = 0;
 
     for (const tool of srv.tools) {
-      const reasons = diagByServerTool.get(`${srvKey}::${tool.name}`) ?? [];
+      const toolKey = `${srvKey}::${tool.name}`;
+      const reasons = diagByServerTool.get(toolKey) ?? [];
       const isZombie = reasons.includes('ZOMBIE_TOOL');
-      const isDuplicate = includeDuplicates && reasons.includes('DUPLICATE_TOOL');
+      const isDuplicate =
+        includeDuplicates && reasons.includes('DUPLICATE_TOOL') && redundantDupKeys.has(toolKey);
       const isBloated =
         includeBloated &&
         (tool.tokens.description > descThreshold || tool.schemaDepth >= 6 || tool.unionCount >= 8);
@@ -99,11 +123,24 @@ function applyServerDisablePatch(
     mcpServers[srv.name] = { ...(mcpServers[srv.name] as object), enabled: false };
     existing.mcp_servers = mcpServers;
   } else if (srv.client === 'claude-code') {
-    const list = Array.isArray(existing.disabledMcpServers)
-      ? (existing.disabledMcpServers as string[])
-      : [];
-    if (!list.includes(srv.name)) list.push(srv.name);
-    existing.disabledMcpServers = list;
+    const projPath = extractClaudeProjectPath(srv.jsonPointer);
+    if (projPath) {
+      const projects = (existing.projects as Record<string, unknown>) ?? {};
+      const projEntry = (projects[projPath] as Record<string, unknown>) ?? {};
+      const list = Array.isArray(projEntry.disabledMcpServers)
+        ? (projEntry.disabledMcpServers as string[])
+        : [];
+      if (!list.includes(srv.name)) list.push(srv.name);
+      projEntry.disabledMcpServers = list;
+      projects[projPath] = projEntry;
+      existing.projects = projects;
+    } else {
+      const list = Array.isArray(existing.disabledMcpServers)
+        ? (existing.disabledMcpServers as string[])
+        : [];
+      if (!list.includes(srv.name)) list.push(srv.name);
+      existing.disabledMcpServers = list;
+    }
   } else if (srv.client === 'vscode') {
     const servers = (existing.servers as Record<string, unknown>) ?? {};
     servers[srv.name] = { disabled: true };
@@ -143,12 +180,26 @@ function applyToolPrunePatch(
     };
     existing.servers = servers;
   } else {
-    const mcpServers = (existing.mcpServers as Record<string, unknown>) ?? {};
-    mcpServers[srv.name] = {
-      ...(mcpServers[srv.name] as object),
-      disabledTools: toolsToPrune,
-    };
-    existing.mcpServers = mcpServers;
+    const projPath = srv.client === 'claude-code' ? extractClaudeProjectPath(srv.jsonPointer) : undefined;
+    if (projPath) {
+      const projects = (existing.projects as Record<string, unknown>) ?? {};
+      const projEntry = (projects[projPath] as Record<string, unknown>) ?? {};
+      const mcpServers = (projEntry.mcpServers as Record<string, unknown>) ?? {};
+      mcpServers[srv.name] = {
+        ...(mcpServers[srv.name] as object),
+        disabledTools: toolsToPrune,
+      };
+      projEntry.mcpServers = mcpServers;
+      projects[projPath] = projEntry;
+      existing.projects = projects;
+    } else {
+      const mcpServers = (existing.mcpServers as Record<string, unknown>) ?? {};
+      mcpServers[srv.name] = {
+        ...(mcpServers[srv.name] as object),
+        disabledTools: toolsToPrune,
+      };
+      existing.mcpServers = mcpServers;
+    }
   }
 
   patchByPath[srv.configPath] = existing;
@@ -163,7 +214,7 @@ function buildUnifiedDiffText(
   for (const srv of serversToDisable) {
     const lines = hunksByFile.get(srv.configPath) ?? [];
     if (srv.client === 'codex' || srv.configPath.endsWith('.toml')) {
-      lines.push(` [mcp_servers.${srv.name}]`);
+      lines.push(` [mcp_servers.${formatTomlKey(srv.name)}]`);
       lines.push(`+enabled = false # saves ~${srv.tokensSaved} tokens (${srv.reason})`);
     } else if (srv.client === 'claude-code') {
       lines.push(`   "disabledMcpServers": [`);
@@ -181,7 +232,7 @@ function buildUnifiedDiffText(
     const lines = hunksByFile.get(entry.configPath) ?? [];
     const quoted = entry.tools.map((t) => `"${t}"`).join(', ');
     if (entry.client === 'codex' || entry.configPath.endsWith('.toml')) {
-      lines.push(` [mcp_servers.${entry.serverName}]`);
+      lines.push(` [mcp_servers.${formatTomlKey(entry.serverName)}]`);
       lines.push(`+disabled_tools = [${quoted}] # saves ~${entry.tokensSaved} tokens`);
     } else {
       lines.push(`   "${entry.serverName}": {`);

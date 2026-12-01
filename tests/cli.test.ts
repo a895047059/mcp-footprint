@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { countTokens, MCP_SERVER_TOOLS } from '../src/index.js';
+import { countTokens, MCP_SERVER_TOOLS, PACKAGE_VERSION } from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -189,4 +189,13 @@ test('Layer-A compliance: zero /go/, zero rel="sponsored", zero telemetry, bundl
   assert.equal(tokenizerText.includes('__dirname'), false);
   assert.equal(tokenizerText.includes("from 'js-tiktoken'"), false);
   assert.ok(tokenizerText.includes("from 'js-tiktoken/lite'"));
+
+  const pkgJson = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+    version: string;
+    bin: Record<string, string>;
+  };
+  assert.equal(PACKAGE_VERSION, pkgJson.version);
+  assert.equal(pkgJson.bin['mcp-footprint'], 'dist/bin/cli.js');
+  const { stdout: verOut } = await execFileAsync(process.execPath, [CLI_PATH, '--version']);
+  assert.equal(verOut.trim(), pkgJson.version);
 });

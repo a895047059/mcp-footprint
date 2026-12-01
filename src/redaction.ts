@@ -40,8 +40,92 @@ export function buildJsonPointer(segments: string[]): string {
   return '/' + segments.map(escapeJsonPointerSegment).join('/');
 }
 
+function redactUrlSubstrings(input: string): string {
+  return input.replace(/https?:\/\/[^\s"'`<>(){}]+/gi, (match) => {
+    let urlPart = match;
+
+    // 1. Redact userinfo in authority (before first path/query/hash delimiter)
+    urlPart = urlPart.replace(
+      /^(https?:\/\/)([^/?#\s@]+)@/i,
+      (_full, scheme: string, userInfo: string) => {
+        if (userInfo.includes(':')) {
+          return `${scheme}[REDACTED]:[REDACTED]@`;
+        }
+        return `${scheme}[REDACTED]@`;
+      }
+    );
+
+    // 2. Redact all query parameter values (?k1=v1&k2=v2...)
+    const qIdx = urlPart.indexOf('?');
+    if (qIdx >= 0) {
+      const hashIdx = urlPart.indexOf('#', qIdx);
+      const base = urlPart.slice(0, qIdx);
+      const query = hashIdx >= 0 ? urlPart.slice(qIdx + 1, hashIdx) : urlPart.slice(qIdx + 1);
+      const hash = hashIdx >= 0 ? urlPart.slice(hashIdx) : '';
+      const maskedQuery = query
+        .split('&')
+        .filter((part) => part.length > 0)
+        .map((part) => {
+          const eq = part.indexOf('=');
+          return eq >= 0 ? `${part.slice(0, eq)}=[REDACTED]` : `${part}=[REDACTED]`;
+        })
+        .join('&');
+      urlPart = maskedQuery ? `${base}?${maskedQuery}${hash}` : `${base}${hash}`;
+    }
+
+    return urlPart;
+  });
+}
+
 export function redactSecretPatterns(input: string): string {
-  let out = input;
+  let out = redactUrlSubstrings(input);
+
+  // Redact -H / --header values (quoted or unquoted)
+  out = out.replace(
+    /((?:^|[\s(])(?:-H|--header)(?:=|\s+))(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"',;)\]}]+))/g,
+    (_full, prefix: string, dq?: string, sq?: string, bare?: string) => {
+      const val = dq ?? sq ?? bare ?? '';
+      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
+      const colonIdx = val.indexOf(':');
+      if (colonIdx >= 0) {
+        const headerName = val.slice(0, colonIdx);
+        const afterColon = val.slice(colonIdx + 1);
+        const schemeMatch = afterColon.match(/^(\s*(?:(?:Bearer|Basic|Token|ApiKey)\s+)?)/i);
+        const headerPrefix = `${headerName}:${schemeMatch ? schemeMatch[1] : ' '}`;
+        return `${prefix}${quote}${headerPrefix}[REDACTED]${quote}`;
+      }
+      return `${prefix}${quote}[REDACTED]${quote}`;
+    }
+  );
+
+  // Redact Authorization: <scheme?> <credential>
+  out = out.replace(
+    /\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token|ApiKey)\s+)?)([^\s"',;)}]+)/gi,
+    (full, prefix: string, val: string) => {
+      if (val === '[REDACTED]') return full;
+      if (val.endsWith(']') && !val.startsWith('[')) {
+        return `${prefix}[REDACTED]]`;
+      }
+      return `${prefix}[REDACTED]`;
+    }
+  );
+
+  // Redact inline CLI secret flags (--token=val, --token val, --api-key=val, --secret=val, --password=val, --auth=val, etc.)
+  out = out.replace(
+    /(--(?:[a-z0-9_-]*?(?:token|api[-_]?key|secret|password|passwd|auth|bearer)|key))(=|\s+)(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"',;)}]+))/gi,
+    (full, flag: string, sep: string, dq?: string, sq?: string, bare?: string) => {
+      const val = dq ?? sq ?? bare ?? '';
+      if (val === '[REDACTED]' || /^\$\{[^}]+\}$/.test(val.trim())) {
+        return full;
+      }
+      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
+      if (!quote && val.endsWith(']') && !val.startsWith('[')) {
+        return `${flag}${sep}[REDACTED]]`;
+      }
+      return `${flag}${sep}${quote}[REDACTED]${quote}`;
+    }
+  );
+
   for (const rx of SECRET_INLINE_REGEXES) {
     out = out.replace(rx, (full, prefix?: string) => {
       if (prefix && /^(Bearer|Basic)\s+/i.test(prefix)) {
@@ -50,8 +134,6 @@ export function redactSecretPatterns(input: string): string {
       return '[REDACTED]';
     });
   }
-  // Redact embedded URL credentials in arbitrary text
-  out = out.replace(/(https?:\/\/)([^\s/@:]+):([^\s/@]+)@/gi, '$1[REDACTED]:[REDACTED]@');
   return out;
 }
 

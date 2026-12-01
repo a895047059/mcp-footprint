@@ -1,3 +1,4 @@
+import { makeServerInstanceKey } from './discovery.js';
 import type {
   DiagnosticItem,
   ServerAnalysis,
@@ -97,8 +98,79 @@ export function inspectSchemaComplexity(schema: unknown): SchemaComplexityMetric
   };
 }
 
-function normalizeToolName(name: string): string {
+export function normalizeToolName(name: string): string {
   return name.toLowerCase().replace(/[-_]/g, '');
+}
+
+export function findRedundantDuplicateToolKeys(
+  servers: ServerAnalysis[],
+  diagnostics: DiagnosticItem[]
+): Set<string> {
+  const zombieServerKeys = new Set<string>();
+  const diagDuplicateToolKeys = new Set<string>();
+
+  for (const d of diagnostics) {
+    const srvKey = makeServerInstanceKey({
+      configPath: d.configPath,
+      jsonPointer: d.jsonPointer,
+      name: d.serverName,
+    });
+    if (d.ruleId === 'ZOMBIE_SERVER') {
+      zombieServerKeys.add(srvKey);
+    } else if (d.ruleId === 'DUPLICATE_TOOL' && d.toolName) {
+      diagDuplicateToolKeys.add(`${srvKey}::${d.toolName}`);
+    }
+  }
+
+  const groups = new Map<
+    string,
+    Array<{ srvKey: string; serverOrder: number; tool: ToolAnalysis }>
+  >();
+
+  servers.forEach((srv, serverOrder) => {
+    if (srv.status !== 'probed' && srv.status !== 'static') return;
+    const srvKey = makeServerInstanceKey(srv);
+    if (zombieServerKeys.has(srvKey)) return;
+
+    for (const tool of srv.tools) {
+      const norm = normalizeToolName(tool.name);
+      const list = groups.get(norm) ?? [];
+      list.push({ srvKey, serverOrder, tool });
+      groups.set(norm, list);
+    }
+  });
+
+  const redundant = new Set<string>();
+
+  for (const entries of groups.values()) {
+    if (entries.length < 2) continue;
+    const distinctServers = new Set(entries.map((e) => e.srvKey));
+    const hasDiag = entries.some((e) => diagDuplicateToolKeys.has(`${e.srvKey}::${e.tool.name}`));
+    if (!hasDiag && distinctServers.size < 2) continue;
+
+    // Retain 1 canonical copy: highest observed callCount, breaking ties by first active server in config order
+    let canonical = entries[0];
+    for (let i = 1; i < entries.length; i++) {
+      const cand = entries[i];
+      const candCalls = cand.tool.callCount ?? -1;
+      const bestCalls = canonical.tool.callCount ?? -1;
+      if (candCalls > bestCalls) {
+        canonical = cand;
+      } else if (candCalls === bestCalls && cand.serverOrder < canonical.serverOrder) {
+        canonical = cand;
+      }
+    }
+
+    for (const entry of entries) {
+      if (entry === canonical) continue;
+      if (entry.srvKey === canonical.srvKey && entry.tool.name === canonical.tool.name) {
+        continue;
+      }
+      redundant.add(`${entry.srvKey}::${entry.tool.name}`);
+    }
+  }
+
+  return redundant;
 }
 
 export function evaluateDiagnostics(params: {
@@ -241,16 +313,24 @@ export function evaluateDiagnostics(params: {
   for (const [toolName, entries] of exactMap.entries()) {
     if (entries.length < 2) continue;
     const serverNames = Array.from(new Set(entries.map((e) => e.server.name)));
+    const distinctInstances = new Set(entries.map((e) => makeServerInstanceKey(e.server)));
     duplicateToolCount += entries.length - 1;
 
     for (const { server, tool } of entries) {
-      const others = serverNames.filter((n) => n !== server.name);
+      const selfKey = makeServerInstanceKey(server);
+      const others = Array.from(
+        new Set(
+          entries
+            .filter((e) => makeServerInstanceKey(e.server) !== selfKey)
+            .map((e) => (e.server.name !== server.name ? e.server.name : `${e.server.name} (${e.server.jsonPointer || e.server.sourceLabel})`))
+        )
+      );
       tool.duplicateOf = Array.from(new Set([...(tool.duplicateOf ?? []), ...others]));
-      const dedupKey = `exact:${server.configPath}:${server.name}:${toolName}`;
+      const dedupKey = `exact:${selfKey}:${toolName}`;
       if (duplicatePairsReported.has(dedupKey)) continue;
       duplicatePairsReported.add(dedupKey);
 
-      const isCrossServer = serverNames.length >= 2;
+      const isCrossServer = distinctInstances.size >= 2;
       diagnostics.push({
         severity: isCrossServer ? 'error' : 'warning',
         ruleId: 'DUPLICATE_TOOL',
@@ -272,15 +352,16 @@ export function evaluateDiagnostics(params: {
   for (const [, entries] of normMap.entries()) {
     if (entries.length < 2) continue;
     const distinctExactNames = new Set(entries.map((e) => e.tool.name));
-    const distinctServers = new Set(entries.map((e) => e.server.name));
-    if (distinctExactNames.size < 2 || distinctServers.size < 2) continue;
+    const distinctInstances = new Set(entries.map((e) => makeServerInstanceKey(e.server)));
+    if (distinctExactNames.size < 2 || distinctInstances.size < 2) continue;
 
     for (const { server, tool } of entries) {
+      const selfKey = makeServerInstanceKey(server);
       const others = entries
-        .filter((e) => e.server.name !== server.name)
+        .filter((e) => makeServerInstanceKey(e.server) !== selfKey)
         .map((e) => `${e.server.name}:${e.tool.name}`);
       tool.duplicateOf = Array.from(new Set([...(tool.duplicateOf ?? []), ...others]));
-      const dedupKey = `norm:${server.configPath}:${server.name}:${tool.name}`;
+      const dedupKey = `norm:${selfKey}:${tool.name}`;
       if (duplicatePairsReported.has(dedupKey)) continue;
       duplicatePairsReported.add(dedupKey);
       duplicateToolCount += 1;
@@ -296,7 +377,7 @@ export function evaluateDiagnostics(params: {
         jsonPointer: server.jsonPointer,
         keyPath: server.keyPath,
         collidingServers: entries
-          .filter((e) => e.server.name !== server.name)
+          .filter((e) => makeServerInstanceKey(e.server) !== selfKey)
           .map((e) => e.server.name),
         suggestedFix: `Review overlapping tool "${tool.name}" and keep only one canonical implementation.`,
       });

@@ -355,3 +355,99 @@ test('probes Legacy HTTP+SSE server and supports 405 fallback when transport uns
     server.close();
   }
 });
+
+test('redacts URL query params, credentials, CLI flags, and headers in live probe errors and stderr', async () => {
+  await withTempDir(async (dir) => {
+    const failFlagsScript = path.join(dir, 'fail-flags.mjs');
+    await fs.writeFile(
+      failFlagsScript,
+      `process.stderr.write(
+  'Failed https://api.example.com/mcp?api_key=secret123&region=us-east ' +
+  '--token=mysecret1 --token mysecret2 --api-key=ak123 --api-key ak456 ' +
+  '--secret=sec1 --password=pw1 --auth=au1\\n'
+);
+process.exit(1);
+`,
+      'utf8'
+    );
+
+    const failHeadersScript = path.join(dir, 'fail-headers.mjs');
+    await fs.writeFile(
+      failHeadersScript,
+      `process.stderr.write(
+  'Auth failed -H "Authorization: Bearer hdrSecret99" ' +
+  'Authorization: Bearer rawBearer88 Authorization: Basic YWRtaW46c2VjcmV0\\n'
+);
+process.exit(1);
+`,
+      'utf8'
+    );
+
+    const cfgPath = path.join(dir, 'mcp.json');
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        mcpServers: {
+          remote_cred_srv: {
+            type: 'http',
+            url: 'https://topUserSecret99:topPassSecret88@example.com/mcp?api_key=secret123&region=us',
+          },
+          stderr_flags_srv: {
+            command: process.execPath,
+            args: [failFlagsScript],
+          },
+          stderr_headers_srv: {
+            command: process.execPath,
+            args: [failHeadersScript],
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    const report = await analyzeFootprint({
+      configPaths: [cfgPath],
+      includeGlobal: false,
+      timeoutMs: 2000,
+    });
+
+    const remoteSrv = report.servers.find((s) => s.name === 'remote_cred_srv')!;
+    const flagsSrv = report.servers.find((s) => s.name === 'stderr_flags_srv')!;
+    const headersSrv = report.servers.find((s) => s.name === 'stderr_headers_srv')!;
+    assert.equal(remoteSrv.status, 'failed');
+    assert.equal(flagsSrv.status, 'failed');
+    assert.equal(headersSrv.status, 'failed');
+    assert.ok(remoteSrv.error?.includes('api_key=[REDACTED]'));
+    assert.ok(remoteSrv.error?.includes('region=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('api_key=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--token=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--token [REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--api-key=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--secret=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--password=[REDACTED]'));
+    assert.ok(flagsSrv.error?.includes('--auth=[REDACTED]'));
+    assert.ok(headersSrv.error?.includes('-H "Authorization: Bearer [REDACTED]"'));
+    assert.ok(headersSrv.error?.includes('Authorization: Bearer [REDACTED]'));
+    assert.ok(headersSrv.error?.includes('Authorization: Basic [REDACTED]'));
+
+    const serialized = JSON.stringify(report);
+    for (const secret of [
+      'topUserSecret99',
+      'topPassSecret88',
+      'secret123',
+      'us-east',
+      'mysecret1',
+      'mysecret2',
+      'ak123',
+      'ak456',
+      'sec1',
+      'pw1',
+      'au1',
+      'hdrSecret99',
+      'rawBearer88',
+      'YWRtaW46c2VjcmV0',
+    ]) {
+      assert.equal(serialized.includes(secret), false, `Secret leaked in live probe report: ${secret}`);
+    }
+  });
+});

@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import { discoverConfigsWithRuntime, makeServerInstanceKey } from './discovery.js';
-import { evaluateDiagnostics, inspectSchemaComplexity } from './diagnostics.js';
+import {
+  evaluateDiagnostics,
+  findRedundantDuplicateToolKeys,
+  inspectSchemaComplexity,
+} from './diagnostics.js';
 import { probeServer } from './probe.js';
 import {
   lookupServerCallCount,
@@ -26,7 +30,7 @@ import type {
   ToolDefinition,
 } from './types.js';
 
-export const PACKAGE_VERSION = '0.1.0';
+export const PACKAGE_VERSION = '0.1.1';
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -61,13 +65,18 @@ function buildToolAnalyses(
 
 function computePotentialSavings(diagnostics: DiagnosticItem[], servers: ServerAnalysis[]): number {
   const seenTools = new Set<string>();
+  const redundantDupKeys = findRedundantDuplicateToolKeys(servers, diagnostics);
   let savings = 0;
 
   // First count zombie servers completely
   const zombieServers = new Set<string>();
   for (const d of diagnostics) {
     if (d.ruleId === 'ZOMBIE_SERVER') {
-      const key = `${d.configPath}#${d.serverName}`;
+      const key = makeServerInstanceKey({
+        configPath: d.configPath,
+        jsonPointer: d.jsonPointer,
+        name: d.serverName,
+      });
       if (!zombieServers.has(key)) {
         zombieServers.add(key);
         savings += d.tokenImpact;
@@ -75,12 +84,19 @@ function computePotentialSavings(diagnostics: DiagnosticItem[], servers: ServerA
     }
   }
 
-  // Then count zombie tools & duplicates on non-zombie servers
+  // Then count zombie tools & redundant duplicates (retaining 1 canonical copy per duplicate group)
   for (const d of diagnostics) {
     if (d.ruleId === 'ZOMBIE_TOOL' || d.ruleId === 'DUPLICATE_TOOL') {
-      const srvKey = `${d.configPath}#${d.serverName}`;
+      const srvKey = makeServerInstanceKey({
+        configPath: d.configPath,
+        jsonPointer: d.jsonPointer,
+        name: d.serverName,
+      });
       if (zombieServers.has(srvKey)) continue;
       const toolKey = `${srvKey}::${d.toolName ?? ''}`;
+      if (d.ruleId === 'DUPLICATE_TOOL' && !redundantDupKeys.has(toolKey)) {
+        continue;
+      }
       if (!seenTools.has(toolKey)) {
         seenTools.add(toolKey);
         savings += d.tokenImpact;

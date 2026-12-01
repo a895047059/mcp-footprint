@@ -235,16 +235,37 @@ test('emits CONFIG_PARSE_ERROR for malformed JSON/TOML without crashing', async 
   await withTempWorkspace(async (root) => {
     const badJson = path.join(root, 'bad.json');
     const badToml = path.join(root, 'bad.toml');
+    const badComment = path.join(root, 'bad-comment.jsonc');
     await fs.writeFile(badJson, '{ "mcpServers": ', 'utf8');
     await fs.writeFile(badToml, '[mcp_servers.broken\ncommand = ', 'utf8');
+    await fs.writeFile(badComment, '{ "mcpServers": {}, /* unterminated', 'utf8');
 
     const res = await discoverConfigs({
       cwd: root,
-      configPaths: [badJson, badToml],
+      configPaths: [badJson, badToml, badComment],
       env: {},
     });
 
-    assert.equal(res.diagnostics.length, 2);
+    assert.equal(res.diagnostics.length, 3);
     assert.ok(res.diagnostics.every((d) => d.ruleId === 'CONFIG_PARSE_ERROR'));
+  });
+});
+
+test('emits CONFIG_PARSE_ERROR when explicit --config path does not exist', async () => {
+  await withTempWorkspace(async (root) => {
+    const missingPath = path.join(root, 'does-not-exist.json');
+    const res = await discoverConfigs({
+      cwd: root,
+      configPaths: [missingPath],
+      includeGlobal: false,
+      env: {},
+    });
+
+    assert.equal(res.configs.length, 1);
+    assert.equal(res.configs[0].exists, false);
+    assert.equal(res.diagnostics.length, 1);
+    assert.equal(res.diagnostics[0].ruleId, 'CONFIG_PARSE_ERROR');
+    assert.equal(res.diagnostics[0].configPath, missingPath);
+    assert.ok(res.diagnostics[0].message.includes('not found'));
   });
 });
