@@ -7,7 +7,11 @@ import {
   locateTomlSpan,
   offsetToPosition,
   parseJsonPointer,
+  parseTomlInlineTableEntries,
   parseTomlSections,
+  segmentsStartsWith,
+  type TomlInlineEntry,
+  type TomlSectionInfo,
 } from './range-mapper.js';
 import type { ClientType, FootprintReport, PruningDiff, ServerAnalysis } from '../../dist/src/index.js';
 
@@ -249,6 +253,112 @@ export function planDisableToolEdits(
   return edits;
 }
 
+function buildInsertIntoTomlInlineTableEdit(
+  filePath: string,
+  text: string,
+  tableStart: number,
+  tableEnd: number,
+  keyName: string,
+  serializedValue: string,
+  entries: TomlInlineEntry[]
+): TextEditOp | null {
+  if (text[tableStart] !== '{' || text[tableEnd - 1] !== '}') return null;
+  const eol = detectEol(text);
+  const isMultiLine = text.slice(tableStart, tableEnd).includes('\n');
+
+  if (entries.length === 0) {
+    if (isMultiLine) {
+      const parentIndent = detectLineIndent(text, tableStart);
+      return {
+        filePath,
+        startOffset: tableStart + 1,
+        endOffset: tableEnd - 1,
+        newText: `${eol}${parentIndent}  ${keyName} = ${serializedValue}${eol}${parentIndent}`,
+      };
+    }
+    return {
+      filePath,
+      startOffset: tableStart + 1,
+      endOffset: tableEnd - 1,
+      newText: ` ${keyName} = ${serializedValue} `,
+    };
+  }
+
+  if (isMultiLine) {
+    const parentIndent = detectLineIndent(text, tableStart);
+    const firstIndent = detectLineIndent(text, entries[0].keyStart);
+    const childIndent =
+      firstIndent.length > parentIndent.length ? firstIndent : `${parentIndent}  `;
+    return {
+      filePath,
+      startOffset: tableStart + 1,
+      endOffset: tableStart + 1,
+      newText: `${eol}${childIndent}${keyName} = ${serializedValue},`,
+    };
+  }
+
+  // Single-line inline table with existing entries: insert after '{' with a comma,
+  // preserving TOML 1.0 rule (no trailing comma before '}').
+  const needsSpaceAfter =
+    text[tableStart + 1] !== ' ' && text[tableStart + 1] !== '\t' ? ' ' : '';
+  return {
+    filePath,
+    startOffset: tableStart + 1,
+    endOffset: tableStart + 1,
+    newText: ` ${keyName} = ${serializedValue},${needsSpaceAfter}`,
+  };
+}
+
+function findTomlDottedServerEntries(
+  sections: TomlSectionInfo[],
+  targetSegments: string[]
+): Array<{ section: TomlSectionInfo; entry: TomlSectionInfo['entries'][number] }> {
+  const matches: Array<{ section: TomlSectionInfo; entry: TomlSectionInfo['entries'][number] }> = [];
+  for (const section of sections) {
+    if (
+      section.path.length >= targetSegments.length ||
+      !segmentsStartsWith(targetSegments, section.path)
+    ) {
+      continue;
+    }
+    for (const entry of section.entries) {
+      if (entry.path.length > targetSegments.length && segmentsStartsWith(entry.path, targetSegments)) {
+        matches.push({ section, entry });
+      }
+    }
+  }
+  return matches;
+}
+
+function findTomlEntryLineEnd(text: string, valueEnd: number): number {
+  let pos = valueEnd;
+  while (pos < text.length && text[pos] !== '\n' && text[pos] !== '\r') {
+    pos += 1;
+  }
+  return pos;
+}
+
+function buildAppendTomlDottedEntryEdit(
+  filePath: string,
+  text: string,
+  lastMatch: { section: TomlSectionInfo; entry: TomlSectionInfo['entries'][number] },
+  targetSegments: string[],
+  propName: string,
+  serializedValue: string
+): TextEditOp {
+  const relSegments = targetSegments.slice(lastMatch.section.path.length);
+  const fullKey = [...relSegments, propName].map(formatTomlKey).join('.');
+  const indent = detectLineIndent(text, lastMatch.entry.keyStart);
+  const insertOffset = findTomlEntryLineEnd(text, lastMatch.entry.valueEnd);
+  const eol = detectEol(text);
+  return {
+    filePath,
+    startOffset: insertOffset,
+    endOffset: insertOffset,
+    newText: `${eol}${indent}${fullKey} = ${serializedValue}`,
+  };
+}
+
 function planTomlDisableToolEdits(
   text: string,
   server: ServerEditTarget,
@@ -311,21 +421,122 @@ function planTomlDisableToolEdits(
     return edits;
   }
 
-  // Fallback: dotted key or append section
-  const span = locateTomlSpan(text, [...targetSegments, 'disabled_tools']);
-  if (span.found && span.valueStart !== undefined && span.valueEnd !== undefined && text[span.valueStart] === '[') {
-    const mergeEdit = buildStringArrayMergeEdit(
-      server.configPath,
-      text,
-      span.valueStart,
-      span.valueEnd,
-      cleanTools,
-      'toml'
+  // Case 2: Inline table (e.g. [mcp_servers]\ninline_srv = { ... } or mcp_servers.inline_srv = { ... })
+  const serverSpan = locateTomlSpan(text, targetSegments);
+  if (
+    serverSpan.found &&
+    !serverSpan.isDottedKeyContainer &&
+    serverSpan.valueStart !== undefined &&
+    serverSpan.valueEnd !== undefined
+  ) {
+    const rawVal = text.slice(serverSpan.valueStart, serverSpan.valueEnd);
+    const trimmedOffset = rawVal.search(/\S/);
+    if (trimmedOffset !== -1 && rawVal[trimmedOffset] === '{') {
+      const tableStart = serverSpan.valueStart + trimmedOffset;
+      const tableEnd = serverSpan.valueEnd;
+      const inlineEntries = parseTomlInlineTableEntries(text, tableStart, tableEnd);
+
+      const disabledEntry = inlineEntries.find(
+        (e) =>
+          e.path.length === 1 &&
+          (e.path[0] === 'disabled_tools' || e.path[0] === 'disabledTools')
+      );
+      if (disabledEntry && text[disabledEntry.valueStart] === '[') {
+        const mergeEdit = buildStringArrayMergeEdit(
+          server.configPath,
+          text,
+          disabledEntry.valueStart,
+          disabledEntry.valueEnd,
+          cleanTools,
+          'toml'
+        );
+        if (mergeEdit) edits.push(mergeEdit);
+      } else {
+        const insertEdit = buildInsertIntoTomlInlineTableEdit(
+          server.configPath,
+          text,
+          tableStart,
+          tableEnd,
+          'disabled_tools',
+          `[${cleanTools.map((t) => JSON.stringify(t)).join(', ')}]`,
+          inlineEntries
+        );
+        if (insertEdit) edits.push(insertEdit);
+      }
+
+      const enabledEntry = inlineEntries.find(
+        (e) =>
+          e.path.length === 1 &&
+          (e.path[0] === 'enabled_tools' || e.path[0] === 'enabledTools')
+      );
+      if (enabledEntry && text[enabledEntry.valueStart] === '[') {
+        const removeEdit = buildTomlRemoveFromArrayEdit(
+          server.configPath,
+          text,
+          enabledEntry.valueStart,
+          enabledEntry.valueEnd,
+          cleanTools
+        );
+        if (removeEdit) edits.push(removeEdit);
+      }
+
+      return edits;
+    }
+  }
+
+  // Case 3: Dotted keys (e.g. mcp_servers.dotted_srv.command = "..." or [mcp_servers]\ndotted_srv.command = "...")
+  const dottedMatches = findTomlDottedServerEntries(sections, targetSegments);
+  if (dottedMatches.length > 0) {
+    const disabledMatch = dottedMatches.find(
+      ({ entry }) =>
+        entry.path.length === targetSegments.length + 1 &&
+        (entry.path[entry.path.length - 1] === 'disabled_tools' ||
+          entry.path[entry.path.length - 1] === 'disabledTools')
     );
-    if (mergeEdit) edits.push(mergeEdit);
+    if (disabledMatch && text[disabledMatch.entry.valueStart] === '[') {
+      const mergeEdit = buildStringArrayMergeEdit(
+        server.configPath,
+        text,
+        disabledMatch.entry.valueStart,
+        disabledMatch.entry.valueEnd,
+        cleanTools,
+        'toml'
+      );
+      if (mergeEdit) edits.push(mergeEdit);
+    } else {
+      edits.push(
+        buildAppendTomlDottedEntryEdit(
+          server.configPath,
+          text,
+          dottedMatches[dottedMatches.length - 1],
+          targetSegments,
+          'disabled_tools',
+          `[${cleanTools.map((t) => JSON.stringify(t)).join(', ')}]`
+        )
+      );
+    }
+
+    const enabledMatch = dottedMatches.find(
+      ({ entry }) =>
+        entry.path.length === targetSegments.length + 1 &&
+        (entry.path[entry.path.length - 1] === 'enabled_tools' ||
+          entry.path[entry.path.length - 1] === 'enabledTools')
+    );
+    if (enabledMatch && text[enabledMatch.entry.valueStart] === '[') {
+      const removeEdit = buildTomlRemoveFromArrayEdit(
+        server.configPath,
+        text,
+        enabledMatch.entry.valueStart,
+        enabledMatch.entry.valueEnd,
+        cleanTools
+      );
+      if (removeEdit) edits.push(removeEdit);
+    }
+
     return edits;
   }
 
+  // Case 4: Server not yet defined in TOML -> safe to append new table section at EOF
   const eol = detectEol(text);
   const needsLeadingEol = text.length > 0 && !text.endsWith('\n') && !text.endsWith('\r') ? eol : '';
   return [
@@ -382,24 +593,59 @@ export function planDisableClaudeServersInContainer(
   return insertEdit ? [insertEdit] : [];
 }
 
-export function planDisableServerEdits(
-  text: string,
-  format: 'json' | 'jsonc' | 'toml',
-  server: ServerEditTarget
-): TextEditOp[] {
-  if (format === 'toml') {
-    const pointerSegments = parseJsonPointer(server.jsonPointer);
-    const targetSegments = pointerSegments.length > 0 ? pointerSegments : ['mcp_servers', server.name];
-    const sections = parseTomlSections(text);
-    const section = sections.find(
-      (s) =>
-        s.path.length === targetSegments.length &&
-        s.path.every((seg, idx) => seg === targetSegments[idx])
-    );
+function planTomlDisableServerEdits(text: string, server: ServerEditTarget): TextEditOp[] {
+  const pointerSegments = parseJsonPointer(server.jsonPointer);
+  const targetSegments = pointerSegments.length > 0 ? pointerSegments : ['mcp_servers', server.name];
+  const sections = parseTomlSections(text);
+  const section = sections.find(
+    (s) =>
+      s.path.length === targetSegments.length &&
+      s.path.every((seg, idx) => seg === targetSegments[idx])
+  );
 
-    if (section) {
-      const enabledEntry = section.entries.find(
-        (e) => e.path.length === targetSegments.length + 1 && e.path[e.path.length - 1] === 'enabled'
+  if (section) {
+    const enabledEntry = section.entries.find(
+      (e) => e.path.length === targetSegments.length + 1 && e.path[e.path.length - 1] === 'enabled'
+    );
+    if (enabledEntry) {
+      const currentVal = text.slice(enabledEntry.valueStart, enabledEntry.valueEnd).trim();
+      if (currentVal === 'false') return [];
+      return [
+        {
+          filePath: server.configPath,
+          startOffset: enabledEntry.valueStart,
+          endOffset: enabledEntry.valueEnd,
+          newText: 'false',
+        },
+      ];
+    }
+    const eol = detectEol(text);
+    return [
+      {
+        filePath: server.configPath,
+        startOffset: section.headerLineEnd,
+        endOffset: section.headerLineEnd,
+        newText: `${eol}enabled = false`,
+      },
+    ];
+  }
+
+  // Case 2: Inline table (e.g. [mcp_servers]\ninline_srv = { ... } or mcp_servers.inline_srv = { ... })
+  const serverSpan = locateTomlSpan(text, targetSegments);
+  if (
+    serverSpan.found &&
+    !serverSpan.isDottedKeyContainer &&
+    serverSpan.valueStart !== undefined &&
+    serverSpan.valueEnd !== undefined
+  ) {
+    const rawVal = text.slice(serverSpan.valueStart, serverSpan.valueEnd);
+    const trimmedOffset = rawVal.search(/\S/);
+    if (trimmedOffset !== -1 && rawVal[trimmedOffset] === '{') {
+      const tableStart = serverSpan.valueStart + trimmedOffset;
+      const tableEnd = serverSpan.valueEnd;
+      const inlineEntries = parseTomlInlineTableEntries(text, tableStart, tableEnd);
+      const enabledEntry = inlineEntries.find(
+        (e) => e.path.length === 1 && e.path[0] === 'enabled'
       );
       if (enabledEntry) {
         const currentVal = text.slice(enabledEntry.valueStart, enabledEntry.valueEnd).trim();
@@ -413,43 +659,72 @@ export function planDisableServerEdits(
           },
         ];
       }
-      const eol = detectEol(text);
-      return [
-        {
-          filePath: server.configPath,
-          startOffset: section.headerLineEnd,
-          endOffset: section.headerLineEnd,
-          newText: `${eol}enabled = false`,
-        },
-      ];
+      const insertEdit = buildInsertIntoTomlInlineTableEdit(
+        server.configPath,
+        text,
+        tableStart,
+        tableEnd,
+        'enabled',
+        'false',
+        inlineEntries
+      );
+      return insertEdit ? [insertEdit] : [];
     }
+  }
 
-    const dottedEnabled = locateTomlSpan(text, [...targetSegments, 'enabled']);
-    if (
-      dottedEnabled.found &&
-      dottedEnabled.valueStart !== undefined &&
-      dottedEnabled.valueEnd !== undefined
-    ) {
+  // Case 3: Dotted keys (e.g. mcp_servers.dotted_srv.command = "..." or [mcp_servers]\ndotted_srv.command = "...")
+  const dottedMatches = findTomlDottedServerEntries(sections, targetSegments);
+  if (dottedMatches.length > 0) {
+    const enabledMatch = dottedMatches.find(
+      ({ entry }) =>
+        entry.path.length === targetSegments.length + 1 &&
+        entry.path[entry.path.length - 1] === 'enabled'
+    );
+    if (enabledMatch) {
+      const currentVal = text
+        .slice(enabledMatch.entry.valueStart, enabledMatch.entry.valueEnd)
+        .trim();
+      if (currentVal === 'false') return [];
       return [
         {
           filePath: server.configPath,
-          startOffset: dottedEnabled.valueStart,
-          endOffset: dottedEnabled.valueEnd,
+          startOffset: enabledMatch.entry.valueStart,
+          endOffset: enabledMatch.entry.valueEnd,
           newText: 'false',
         },
       ];
     }
-
-    const eol = detectEol(text);
-    const needsLeadingEol = text.length > 0 && !text.endsWith('\n') && !text.endsWith('\r') ? eol : '';
     return [
-      {
-        filePath: server.configPath,
-        startOffset: text.length,
-        endOffset: text.length,
-        newText: `${needsLeadingEol}${eol}[mcp_servers.${formatTomlKey(server.name)}]${eol}enabled = false${eol}`,
-      },
+      buildAppendTomlDottedEntryEdit(
+        server.configPath,
+        text,
+        dottedMatches[dottedMatches.length - 1],
+        targetSegments,
+        'enabled',
+        'false'
+      ),
     ];
+  }
+
+  const eol = detectEol(text);
+  const needsLeadingEol = text.length > 0 && !text.endsWith('\n') && !text.endsWith('\r') ? eol : '';
+  return [
+    {
+      filePath: server.configPath,
+      startOffset: text.length,
+      endOffset: text.length,
+      newText: `${needsLeadingEol}${eol}[mcp_servers.${formatTomlKey(server.name)}]${eol}enabled = false${eol}`,
+    },
+  ];
+}
+
+export function planDisableServerEdits(
+  text: string,
+  format: 'json' | 'jsonc' | 'toml',
+  server: ServerEditTarget
+): TextEditOp[] {
+  if (format === 'toml') {
+    return planTomlDisableServerEdits(text, server);
   }
 
   if (server.client === 'claude-code') {
@@ -494,6 +769,15 @@ function makeSrvKey(srv: Pick<ServerAnalysis, 'configPath' | 'jsonPointer' | 'na
   return `${srv.configPath}#${srv.jsonPointer || srv.name}`;
 }
 
+function serverDisableCandidateTier(srv: ServerAnalysis, zombieServerKeys: Set<string>): number {
+  const isActive = srv.status === 'probed' || srv.status === 'static';
+  if (isActive && zombieServerKeys.has(makeSrvKey(srv))) return 0;
+  if (isActive && srv.callCount === 0) return 1;
+  if (isActive) return 2;
+  if (srv.status !== 'disabled') return 3;
+  return 4;
+}
+
 export function planPruningDiffEdits(
   fileContentsByPath: Map<string, { text: string; format: 'json' | 'jsonc' | 'toml' }>,
   report: FootprintReport,
@@ -501,11 +785,42 @@ export function planPruningDiffEdits(
 ): TextEditOp[] {
   const edits: TextEditOp[] = [];
   const serverByKey = new Map<string, ServerAnalysis>();
-  const serversByPathAndName = new Map<string, ServerAnalysis>();
+  const serversByPathAndName = new Map<string, ServerAnalysis[]>();
+
+  const zombieServerKeys = new Set<string>();
+  for (const d of report.diagnostics) {
+    if (d.ruleId === 'ZOMBIE_SERVER') {
+      zombieServerKeys.add(
+        makeSrvKey({
+          configPath: d.configPath,
+          jsonPointer: d.jsonPointer,
+          name: d.serverName,
+        })
+      );
+    }
+  }
 
   for (const srv of report.servers) {
     serverByKey.set(makeSrvKey(srv), srv);
-    serversByPathAndName.set(`${srv.configPath}::${srv.name}`, srv);
+    const pathNameKey = `${srv.configPath}::${srv.name}`;
+    const list = serversByPathAndName.get(pathNameKey) ?? [];
+    list.push(srv);
+    serversByPathAndName.set(pathNameKey, list);
+  }
+
+  for (const [pathNameKey, list] of serversByPathAndName.entries()) {
+    if (list.length > 1) {
+      const prioritized = list.map((srv, idx) => ({
+        srv,
+        idx,
+        tier: serverDisableCandidateTier(srv, zombieServerKeys),
+      }));
+      prioritized.sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+      serversByPathAndName.set(
+        pathNameKey,
+        prioritized.map((item) => item.srv)
+      );
+    }
   }
 
   // Group claude-code disabledMcpServers additions per (configPath, projPath) to prevent overlapping array edits
@@ -513,12 +828,24 @@ export function planPruningDiffEdits(
     string,
     { configPath: string; projPath: string | undefined; names: string[] }
   >();
+  const consumedDisableCursor = new Map<string, number>();
+  const seenDisableTargetKeys = new Set<string>();
 
   for (const srvDisable of diff.serversToDisable) {
     const fileEntry = fileContentsByPath.get(srvDisable.configPath);
     if (!fileEntry) continue;
 
-    const matched = serversByPathAndName.get(`${srvDisable.configPath}::${srvDisable.name}`);
+    const pathNameKey = `${srvDisable.configPath}::${srvDisable.name}`;
+    const candidates = serversByPathAndName.get(pathNameKey) ?? [];
+    const cursor = consumedDisableCursor.get(pathNameKey) ?? 0;
+    const matched =
+      candidates.length > 0 ? candidates[Math.min(cursor, candidates.length - 1)] : undefined;
+    consumedDisableCursor.set(pathNameKey, cursor + 1);
+
+    const dedupKey = matched ? makeSrvKey(matched) : pathNameKey;
+    if (seenDisableTargetKeys.has(dedupKey)) continue;
+    seenDisableTargetKeys.add(dedupKey);
+
     const target: ServerEditTarget = {
       name: srvDisable.name,
       client: srvDisable.client,
@@ -558,9 +885,8 @@ export function planPruningDiffEdits(
   for (const [srvKey, toolEntry] of Object.entries(diff.toolsToDisableByServer)) {
     const fileEntry = fileContentsByPath.get(toolEntry.configPath);
     if (!fileEntry) continue;
-    const matched =
-      serverByKey.get(srvKey) ??
-      serversByPathAndName.get(`${toolEntry.configPath}::${toolEntry.serverName}`);
+    const fallbackList = serversByPathAndName.get(`${toolEntry.configPath}::${toolEntry.serverName}`);
+    const matched = serverByKey.get(srvKey) ?? fallbackList?.[0];
 
     const target: ServerEditTarget = {
       name: toolEntry.serverName,

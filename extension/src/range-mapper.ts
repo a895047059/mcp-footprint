@@ -8,6 +8,7 @@ export interface SpanLocation {
   valueEnd?: number;
   headerLineEnd?: number;
   ownSectionEnd?: number;
+  isDottedKeyContainer?: boolean;
   errorOffset?: number;
 }
 
@@ -545,7 +546,7 @@ function parseTomlDottedKey(text: string, pos: number): TomlKeyToken | null {
   };
 }
 
-function scanTomlValueEnd(text: string, start: number): number {
+function scanTomlValueEnd(text: string, start: number, stopAtInlineDelimiters = false): number {
   let i = skipTomlHorizontalWhitespace(text, start);
   if (i >= text.length) return i;
 
@@ -672,7 +673,14 @@ function scanTomlValueEnd(text: string, start: number): number {
         if (bracketDepth === 0 && braceDepth === 0) return i;
         continue;
       }
-      return i;
+      let end = i;
+      while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
+      return end;
+    }
+    if (stopAtInlineDelimiters && ch === ',' && bracketDepth === 0 && braceDepth === 0) {
+      let end = i;
+      while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end -= 1;
+      return end;
     }
     if (ch === '#') {
       if (bracketDepth === 0 && braceDepth === 0) {
@@ -801,7 +809,50 @@ export function parseTomlSections(text: string): TomlSectionInfo[] {
   return sections;
 }
 
-function segmentsEqual(a: string[], b: string[]): boolean {
+export interface TomlInlineEntry {
+  path: string[];
+  keyStart: number;
+  keyEnd: number;
+  valueStart: number;
+  valueEnd: number;
+}
+
+export function parseTomlInlineTableEntries(
+  text: string,
+  tableStart: number,
+  tableEnd: number
+): TomlInlineEntry[] {
+  const entries: TomlInlineEntry[] = [];
+  const limit = Math.min(text.length, tableEnd);
+  let i = tableStart;
+  if (text[i] === '{') i += 1;
+
+  while (i < limit) {
+    i = skipTomlTriviaAndNewlines(text, i);
+    if (i >= limit || text[i] === '}') break;
+    if (text[i] === ',') {
+      i += 1;
+      continue;
+    }
+    const k = parseTomlDottedKey(text, i);
+    if (!k) break;
+    const eq = skipTomlTriviaAndNewlines(text, k.nextPos);
+    if (eq >= limit || text[eq] !== '=') break;
+    const valStart = skipTomlTriviaAndNewlines(text, eq + 1);
+    const valEnd = Math.min(limit, scanTomlValueEnd(text, valStart, true));
+    entries.push({
+      path: k.segments,
+      keyStart: k.keyStart,
+      keyEnd: k.keyEnd,
+      valueStart: valStart,
+      valueEnd: valEnd,
+    });
+    i = Math.max(valEnd, eq + 1);
+  }
+  return entries;
+}
+
+export function segmentsEqual(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
     if (a[i] !== b[i]) return false;
@@ -809,7 +860,7 @@ function segmentsEqual(a: string[], b: string[]): boolean {
   return true;
 }
 
-function segmentsStartsWith(full: string[], prefix: string[]): boolean {
+export function segmentsStartsWith(full: string[], prefix: string[]): boolean {
   if (full.length < prefix.length) return false;
   for (let i = 0; i < prefix.length; i += 1) {
     if (full[i] !== prefix[i]) return false;
@@ -870,40 +921,47 @@ export function locateTomlSpan(text: string, segments: string[]): SpanLocation {
     const parentSegments = segments.slice(0, -1);
     const targetKey = segments[segments.length - 1];
     const parentSpan = locateTomlSpan(text, parentSegments);
-    if (parentSpan.found && parentSpan.valueStart !== undefined && parentSpan.valueEnd !== undefined) {
+    if (
+      parentSpan.found &&
+      !parentSpan.isDottedKeyContainer &&
+      parentSpan.valueStart !== undefined &&
+      parentSpan.valueEnd !== undefined
+    ) {
       const parentRaw = text.slice(parentSpan.valueStart, parentSpan.valueEnd);
       if (parentRaw.trimStart().startsWith('{')) {
-        const innerOffset = parentSpan.valueStart + parentRaw.indexOf('{') + 1;
-        // Simple inline key lookup
-        let i = innerOffset;
-        while (i < parentSpan.valueEnd) {
-          i = skipTomlTriviaAndNewlines(text, i);
-          if (i >= parentSpan.valueEnd || text[i] === '}') break;
-          if (text[i] === ',') {
-            i += 1;
-            continue;
-          }
-          const k = parseTomlDottedKey(text, i);
-          if (!k) break;
-          const eq = skipTomlHorizontalWhitespace(text, k.nextPos);
-          if (text[eq] === '=') {
-            const valStart = skipTomlHorizontalWhitespace(text, eq + 1);
-            const valEnd = scanTomlValueEnd(text, valStart);
-            if (k.segments.length === 1 && k.segments[0] === targetKey) {
-              return {
-                found: true,
-                keyStart: k.keyStart,
-                keyEnd: k.keyEnd,
-                valueStart: valStart,
-                valueEnd: valEnd,
-              };
-            }
-            i = valEnd;
-            continue;
-          }
-          i += 1;
+        const braceStart = parentSpan.valueStart + parentRaw.indexOf('{');
+        const entries = parseTomlInlineTableEntries(text, braceStart, parentSpan.valueEnd);
+        const match = entries.find((e) => e.path.length === 1 && e.path[0] === targetKey);
+        if (match) {
+          return {
+            found: true,
+            keyStart: match.keyStart,
+            keyEnd: match.keyEnd,
+            valueStart: match.valueStart,
+            valueEnd: match.valueEnd,
+          };
         }
       }
+    }
+  }
+
+  // 5. Dotted-key container match (e.g. mcp_servers.foo.command = "npx" when searching ['mcp_servers', 'foo'])
+  for (const sec of sections) {
+    if (sec.path.length >= segments.length || !segmentsStartsWith(segments, sec.path)) {
+      continue;
+    }
+    const firstDotted = sec.entries.find(
+      (e) => e.path.length > segments.length && segmentsStartsWith(e.path, segments)
+    );
+    if (firstDotted) {
+      return {
+        found: true,
+        keyStart: firstDotted.keyStart,
+        keyEnd: firstDotted.keyEnd,
+        valueStart: firstDotted.valueStart,
+        valueEnd: firstDotted.valueEnd,
+        isDottedKeyContainer: true,
+      };
     }
   }
 
@@ -961,6 +1019,59 @@ export function listTomlArrayItems(
   return items;
 }
 
+function extractTomlErrorLineAndCol(
+  message: string,
+  totalLines: number
+): { lineOneBased: number; colOneBased: number } | undefined {
+  // 1. Real smol-toml multi-line codeblock format:
+  //    4:  command = "node"
+  //    5:  broken_key = [1, 2,
+  //                            ^
+  const msgLines = message.split(/\r?\n/);
+  let lastCodeLineNum: number | undefined;
+  for (let i = 0; i < msgLines.length; i += 1) {
+    const codeMatch = msgLines[i].match(/^(\d+\s*:\s{1,2})/);
+    if (codeMatch) {
+      const numMatch = codeMatch[1].match(/^(\d+)/);
+      if (numMatch) {
+        lastCodeLineNum = Number(numMatch[1]);
+      }
+    }
+    const caretMatch = msgLines[i].match(/^(\s*)\^/);
+    if (caretMatch && i > 0) {
+      const prevMatch = msgLines[i - 1].match(/^(\d+\s*:\s{1,2})/);
+      if (prevMatch) {
+        const lineNumMatch = prevMatch[1].match(/^(\d+)/);
+        if (lineNumMatch) {
+          const lineOneBased = Number(lineNumMatch[1]);
+          const caretOffset = caretMatch[1].length;
+          const colZeroBased = Math.max(0, caretOffset - prevMatch[1].length);
+          return { lineOneBased, colOneBased: colZeroBased + 1 };
+        }
+      }
+    }
+  }
+
+  // smol-toml omits the error line & caret when the error occurs on an empty trailing line
+  if (lastCodeLineNum !== undefined) {
+    const lineOneBased = lastCodeLineNum < totalLines ? lastCodeLineNum + 1 : lastCodeLineNum;
+    return { lineOneBased, colOneBased: 1 };
+  }
+
+  // 2. Fallback formats ("TOML parse error: 2:13: ..." or "line 2, col 13")
+  const lineMatch =
+    message.match(/TOML parse error:\s*(\d+)(?::(\d+))?:/i) ||
+    message.match(/line\s+(\d+)(?:,\s*col(?:umn)?\s+(\d+))?/i);
+  if (lineMatch) {
+    return {
+      lineOneBased: Number(lineMatch[1]),
+      colOneBased: lineMatch[2] ? Number(lineMatch[2]) : 1,
+    };
+  }
+
+  return undefined;
+}
+
 export function resolveDiagnosticRange(
   text: string,
   format: 'json' | 'jsonc' | 'toml',
@@ -970,18 +1081,17 @@ export function resolveDiagnosticRange(
 
   if (diag.ruleId === 'CONFIG_PARSE_ERROR') {
     if (format === 'toml') {
-      const lineMatch =
-        diag.message.match(/TOML parse error:\s*(\d+)(?::(\d+))?:/i) ||
-        diag.message.match(/line\s+(\d+)(?:,\s*col(?:umn)?\s+(\d+))?/i);
-      if (lineMatch) {
-        const lineOneBased = Number(lineMatch[1]);
-        const colOneBased = lineMatch[2] ? Number(lineMatch[2]) : 1;
-        const line = Math.max(0, Math.min(lineOneBased - 1, lineStarts.length - 1));
+      const parsedPos = extractTomlErrorLineAndCol(diag.message, lineStarts.length);
+      if (parsedPos) {
+        const line = Math.max(0, Math.min(parsedPos.lineOneBased - 1, lineStarts.length - 1));
         const lineStart = lineStarts[line];
         const nextLineStart = line + 1 < lineStarts.length ? lineStarts[line + 1] : text.length;
-        const lineEnd = Math.max(lineStart, nextLineStart - (text[nextLineStart - 1] === '\n' ? 1 : 0));
-        const startOffset = Math.min(lineStart + Math.max(0, colOneBased - 1), lineEnd);
-        return spanToRangeCoords(text, lineStarts, startOffset, Math.max(startOffset + 1, lineEnd));
+        let lineEnd = nextLineStart;
+        if (lineEnd > lineStart && text[lineEnd - 1] === '\n') lineEnd -= 1;
+        if (lineEnd > lineStart && text[lineEnd - 1] === '\r') lineEnd -= 1;
+        const startOffset = Math.min(lineStart + Math.max(0, parsedPos.colOneBased - 1), lineEnd);
+        const endOffset = startOffset < lineEnd ? Math.max(startOffset + 1, lineEnd) : lineEnd;
+        return spanToRangeCoords(text, lineStarts, startOffset, endOffset);
       }
     } else {
       const offsetMatch = diag.message.match(/at offset (\d+)/i);

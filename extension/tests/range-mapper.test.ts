@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { discoverConfigs } from '../../dist/src/index.js';
 import {
   locateJsoncSpan,
   locateTomlSpan,
@@ -137,4 +141,71 @@ test('resolveDiagnosticRange pinpoints CONFIG_PARSE_ERROR in JSONC and TOML', ()
   });
   assert.equal(tomlCoords.startLine, 1);
   assert.equal(tomlCoords.startChar, 12);
+});
+
+test('resolveDiagnosticRange extracts exact line and column from real smol-toml errors via discoverConfigs()', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-fp-smoltoml-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'config.toml');
+    const badToml = [
+      '[mcp_servers.alpha]',
+      'type = "stdio"',
+      'args = ["a"]',
+      'command = "node"',
+      'broken_key = [1, 2, ',
+    ].join('\n');
+    await fs.writeFile(cfgPath, badToml, 'utf8');
+
+    const discovered = await discoverConfigs({ configPaths: [cfgPath], includeGlobal: false });
+    const parseDiag = discovered.diagnostics.find((d) => d.ruleId === 'CONFIG_PARSE_ERROR');
+    assert.ok(parseDiag, 'Expected real smol-toml CONFIG_PARSE_ERROR diagnostic');
+
+    const coords = resolveDiagnosticRange(badToml, 'toml', parseDiag);
+    assert.equal(coords.startLine, 4);
+    assert.equal(coords.startChar, 20);
+
+    // 2-digit padded line numbers ("9 :  ..." + "10:  ...")
+    const paddedToml = `${'\n'.repeat(8)}[mcp_servers.beta]\nbad_key = [1, 2, `;
+    await fs.writeFile(cfgPath, paddedToml, 'utf8');
+    const discovered2 = await discoverConfigs({ configPaths: [cfgPath], includeGlobal: false });
+    const parseDiag2 = discovered2.diagnostics.find((d) => d.ruleId === 'CONFIG_PARSE_ERROR');
+    assert.ok(parseDiag2);
+    const coords2 = resolveDiagnosticRange(paddedToml, 'toml', parseDiag2);
+    assert.equal(coords2.startLine, 9);
+    assert.equal(coords2.startChar, 17);
+
+    // Empty trailing line after unclosed array (smol-toml omits caret line)
+    const eofToml = 'x = [1, 2\n';
+    await fs.writeFile(cfgPath, eofToml, 'utf8');
+    const discovered3 = await discoverConfigs({ configPaths: [cfgPath], includeGlobal: false });
+    const parseDiag3 = discovered3.diagnostics.find((d) => d.ruleId === 'CONFIG_PARSE_ERROR');
+    assert.ok(parseDiag3);
+    const coords3 = resolveDiagnosticRange(eofToml, 'toml', parseDiag3);
+    assert.equal(coords3.startLine, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('locateTomlSpan isolates inline-table primitive values and dotted-key servers', () => {
+  const toml = [
+    '[mcp_servers]',
+    'inline_srv = { command = "uvx", enabled = true, args = ["pkg"] }',
+    'dotted_srv.command = "node"',
+    'dotted_srv.args = ["srv.js"]',
+  ].join('\n');
+
+  const enabledSpan = locateTomlSpan(toml, ['mcp_servers', 'inline_srv', 'enabled']);
+  assert.equal(enabledSpan.found, true);
+  assert.equal(toml.slice(enabledSpan.valueStart, enabledSpan.valueEnd), 'true');
+
+  const dottedSpan = locateTomlSpan(toml, ['mcp_servers', 'dotted_srv']);
+  assert.equal(dottedSpan.found, true);
+  assert.equal(dottedSpan.isDottedKeyContainer, true);
+  const coords = resolveDiagnosticRange(toml, 'toml', {
+    ruleId: 'ZOMBIE_SERVER',
+    message: '0 calls',
+    jsonPointer: '/mcp_servers/dotted_srv',
+  });
+  assert.equal(coords.startLine, 2);
 });

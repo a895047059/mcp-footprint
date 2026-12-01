@@ -7,6 +7,14 @@ import { installVscodeMock, MockUri, MockVscodeHost } from './mock-vscode.js';
 
 interface BundledExtensionModule {
   activate: (context: { subscriptions: Array<{ dispose(): void }> }) => {
+    analyzer: {
+      getState: () => {
+        loading: boolean;
+        trusted: boolean;
+        liveProbeEnabled: boolean;
+        snapshotPath: string | null;
+      };
+    };
     getReport: () => Record<string, unknown> | null;
     refreshNow: () => Promise<Record<string, unknown> | null>;
     treeProvider: {
@@ -328,6 +336,214 @@ test('bundled extension handles <none> budget sentinel, disableTool, disableServ
       sub.dispose();
     }
   } finally {
+    restoreMock();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('bundled extension fixes TOML inline/dotted pruning, real smol-toml error lines, multi-project ~/.claude.json zombies, and staticSnapshotPath clearing', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-fp-r2-'));
+  const fakeHome = path.join(tmpDir, 'home');
+  const wsDir = path.join(tmpDir, 'ws');
+  const origHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+
+  const host = new MockVscodeHost();
+  host.isTrusted = true;
+  host.workspaceFolders = [{ uri: MockUri.file(wsDir), name: 'ws', index: 0 }];
+  host.setConfig('mcpFootprint.includeGlobalConfigs', true);
+
+  const restoreMock = installVscodeMock(host);
+  try {
+    await fs.mkdir(path.join(fakeHome, '.claude', 'projects', 'proj1'), { recursive: true });
+    await fs.mkdir(path.join(wsDir, '.codex'), { recursive: true });
+
+    const serverScript = path.join(tmpDir, 'mock-mcp.mjs');
+    await fs.writeFile(serverScript, STDIO_FIXTURE_SCRIPT, 'utf8');
+
+    // Session log calling shared_search on dotted_srv & inline_srv (so they stay active for tool pruning)
+    // while shared-srv in ~/.claude.json has 0 calls (ZOMBIE_SERVER across both projects)
+    const sessPath = path.join(fakeHome, '.claude', 'projects', 'proj1', 'sess.jsonl');
+    await fs.writeFile(
+      sessPath,
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date().toISOString(),
+          message: {
+            content: [
+              { type: 'tool_use', name: 'mcp__dotted_srv__shared_search' },
+              { type: 'tool_use', name: 'mcp__inline_srv__shared_search' },
+            ],
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Multi-project ~/.claude.json with duplicate server name "shared-srv"
+    const claudeJsonPath = path.join(fakeHome, '.claude.json');
+    await fs.writeFile(
+      claudeJsonPath,
+      JSON.stringify(
+        {
+          projects: {
+            '/Users/dev/app-one': {
+              mcpServers: {
+                'shared-srv': { command: process.execPath, args: [serverScript] },
+              },
+            },
+            '/Users/dev/app-two': {
+              mcpServers: {
+                'shared-srv': { command: process.execPath, args: [serverScript] },
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    // Codex config.toml with BOTH an inline table and dotted keys under [mcp_servers]
+    const codexTomlPath = path.join(wsDir, '.codex', 'config.toml');
+    await fs.writeFile(
+      codexTomlPath,
+      [
+        '[mcp_servers]',
+        `dotted_srv.command = ${JSON.stringify(process.execPath)}`,
+        `dotted_srv.args = [${JSON.stringify(serverScript)}]`,
+        `inline_srv = { command = ${JSON.stringify(process.execPath)}, args = [${JSON.stringify(serverScript)}] }`,
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+
+    delete require.cache[BUNDLE_PATH];
+    const extModule = require(BUNDLE_PATH) as BundledExtensionModule;
+    const subscriptions: Array<{ dispose(): void }> = [];
+    const api = extModule.activate({ subscriptions });
+    await waitForCondition(() => api.getReport() !== null);
+
+    // 1. Live probe detects bloated tools + multi-project ZOMBIE_SERVER
+    const liveReport = (await host.commands.get('mcpFootprint.probeLive')!()) as {
+      mode: string;
+      diagnostics: Array<{ ruleId: string }>;
+    };
+    assert.equal(liveReport.mode, 'live');
+    assert.ok(liveReport.diagnostics.some((d) => d.ruleId === 'ZOMBIE_SERVER'));
+
+    // 2. Apply pruning diff -> must cleanly edit TOML inline+dotted AND both ~/.claude.json projects
+    const applied = await host.commands.get('mcpFootprint.applyPruningDiff')!({ skipConfirm: true });
+    assert.equal(applied, true);
+
+    const updatedClaude = JSON.parse(await fs.readFile(claudeJsonPath, 'utf8')) as {
+      projects: Record<string, { disabledMcpServers?: string[] }>;
+    };
+    assert.deepEqual(updatedClaude.projects['/Users/dev/app-one'].disabledMcpServers, ['shared-srv']);
+    assert.deepEqual(updatedClaude.projects['/Users/dev/app-two'].disabledMcpServers, ['shared-srv']);
+
+    // Re-probe after pruning -> 0 CONFIG_PARSE_ERRORs and applyPruningDiff is idempotent (false)
+    const afterPrune = (await host.commands.get('mcpFootprint.probeLive')!()) as {
+      diagnostics: Array<{ ruleId: string }>;
+    };
+    assert.equal(
+      afterPrune.diagnostics.filter((d) => d.ruleId === 'CONFIG_PARSE_ERROR').length,
+      0
+    );
+    const secondApply = await host.commands.get('mcpFootprint.applyPruningDiff')!({ skipConfirm: true });
+    assert.equal(secondApply, false);
+
+    // Also verify disabled_tools was written cleanly inside inline_srv & dotted_srv and test disableServer
+    const codexTomlAfter = await fs.readFile(codexTomlPath, 'utf8');
+    assert.ok(codexTomlAfter.includes('dotted_srv.disabled_tools'));
+    assert.ok(!codexTomlAfter.includes('[mcp_servers.inline_srv]'));
+    assert.ok(!codexTomlAfter.includes('[mcp_servers.dotted_srv]'));
+
+    const disabledInline = await host.commands.get('mcpFootprint.disableServer')!({
+      serverName: 'inline_srv',
+      configPath: codexTomlPath,
+      jsonPointer: '/mcp_servers/inline_srv',
+    });
+    assert.equal(disabledInline, true);
+    const disabledDotted = await host.commands.get('mcpFootprint.disableServer')!({
+      serverName: 'dotted_srv',
+      configPath: codexTomlPath,
+      jsonPointer: '/mcp_servers/dotted_srv',
+    });
+    assert.equal(disabledDotted, true);
+
+    const afterDisableReprobe = (await host.commands.get('mcpFootprint.probeLive')!()) as {
+      diagnostics: Array<{ ruleId: string }>;
+      servers: Array<{ name: string; status: string }>;
+    };
+    assert.equal(
+      afterDisableReprobe.diagnostics.filter((d) => d.ruleId === 'CONFIG_PARSE_ERROR').length,
+      0
+    );
+    assert.equal(
+      afterDisableReprobe.servers.find((s) => s.name === 'inline_srv')?.status,
+      'disabled'
+    );
+    assert.equal(
+      afterDisableReprobe.servers.find((s) => s.name === 'dotted_srv')?.status,
+      'disabled'
+    );
+
+    // 3. Test real smol-toml CONFIG_PARSE_ERROR line resolution in DiagnosticCollection
+    await fs.writeFile(
+      codexTomlPath,
+      [
+        '[mcp_servers.broken]',
+        'type = "stdio"',
+        'args = ["a"]',
+        'command = "node"',
+        'broken_key = [1, 2, ',
+      ].join('\n'),
+      'utf8'
+    );
+    await api.refreshNow();
+    const codexUri = MockUri.file(codexTomlPath);
+    await waitForCondition(() => api.diagnosticsManager.getDiagnosticsForUri(codexUri).length > 0);
+    const codexDiags = api.diagnosticsManager.getDiagnosticsForUri(codexUri) as Array<{
+      code: string;
+      range: { start: { line: number; character: number } };
+    }>;
+    const parseErrDiag = codexDiags.find((d) => d.code === 'CONFIG_PARSE_ERROR');
+    assert.ok(parseErrDiag, 'Expected CONFIG_PARSE_ERROR diagnostic on malformed config.toml');
+    assert.equal(parseErrDiag.range.start.line, 4);
+    assert.ok(parseErrDiag.range.start.character >= 13);
+
+    // 4. Test mcpFootprint.staticSnapshotPath clearing when latestReport is already non-null
+    const snapPath = path.join(tmpDir, 'snap.json');
+    await fs.writeFile(
+      snapPath,
+      JSON.stringify({ tools: [{ name: 'snap_tool', description: 'Static snapshot tool.' }] }),
+      'utf8'
+    );
+    host.setConfig('mcpFootprint.staticSnapshotPath', snapPath);
+    host.fireConfigChange('mcpFootprint');
+    const snapReport = (await api.refreshNow()) as { mode: string };
+    assert.equal(snapReport.mode, 'static');
+    assert.equal(api.analyzer.getState().snapshotPath, snapPath);
+
+    host.setConfig('mcpFootprint.staticSnapshotPath', '');
+    host.fireConfigChange('mcpFootprint');
+    assert.equal(api.analyzer.getState().snapshotPath, null);
+    const clearedReport = (await api.refreshNow()) as { mode: string };
+    assert.notEqual(clearedReport.mode, 'static');
+
+    extModule.deactivate();
+    for (const sub of subscriptions) {
+      sub.dispose();
+    }
+  } finally {
+    if (origHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = origHome;
+    }
     restoreMock();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

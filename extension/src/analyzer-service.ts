@@ -65,6 +65,8 @@ export class AnalyzerService implements vscode.Disposable {
   private latestReport: FootprintReport | null = null;
   private liveProbeEnabled = false;
   private activeSnapshotPath: string | null = null;
+  private activeSnapshotFromSetting = false;
+  private lastConfiguredSnapshotPath = '';
   private refreshChain: Promise<FootprintReport | null> = Promise.resolve(null);
   private loading = false;
   private disposed = false;
@@ -73,7 +75,9 @@ export class AnalyzerService implements vscode.Disposable {
     const initial = readExtensionSettings();
     this.liveProbeEnabled =
       vscode.workspace.isTrusted && (initial.probeMode === 'live' || initial.autoProbeOnStartup);
+    this.lastConfiguredSnapshotPath = initial.staticSnapshotPath;
     this.activeSnapshotPath = initial.staticSnapshotPath || null;
+    this.activeSnapshotFromSetting = Boolean(initial.staticSnapshotPath);
   }
 
   public getReport(): FootprintReport | null {
@@ -95,9 +99,15 @@ export class AnalyzerService implements vscode.Disposable {
       vscode.workspace.isTrusted && (settings.probeMode === 'live' || settings.autoProbeOnStartup);
     if (settings.staticSnapshotPath) {
       this.activeSnapshotPath = settings.staticSnapshotPath;
-    } else if (this.activeSnapshotPath && !this.latestReport) {
+      this.activeSnapshotFromSetting = true;
+    } else if (
+      this.activeSnapshotFromSetting ||
+      (Boolean(this.lastConfiguredSnapshotPath) && !settings.staticSnapshotPath)
+    ) {
       this.activeSnapshotPath = null;
+      this.activeSnapshotFromSetting = false;
     }
+    this.lastConfiguredSnapshotPath = settings.staticSnapshotPath;
     this.stateEmitter.fire(this.getState());
   }
 
@@ -132,6 +142,7 @@ export class AnalyzerService implements vscode.Disposable {
       return this.refresh({ forceMode: 'dry-run' });
     }
     this.activeSnapshotPath = null;
+    this.activeSnapshotFromSetting = false;
     this.liveProbeEnabled = true;
     return this.refresh({ forceMode: 'live' });
   }
@@ -146,9 +157,8 @@ export class AnalyzerService implements vscode.Disposable {
       return this.refresh({ forceMode: 'dry-run' });
     }
     this.liveProbeEnabled = !this.liveProbeEnabled;
-    if (this.liveProbeEnabled) {
-      this.activeSnapshotPath = null;
-    }
+    this.activeSnapshotPath = null;
+    this.activeSnapshotFromSetting = false;
     this.stateEmitter.fire(this.getState());
     return this.refresh({ forceMode: this.liveProbeEnabled ? 'live' : 'dry-run' });
   }
@@ -157,7 +167,8 @@ export class AnalyzerService implements vscode.Disposable {
     if (pathOrJson !== undefined) {
       const trimmed = pathOrJson.trim();
       if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
-        this.activeSnapshotPath = trimmed;
+        this.activeSnapshotPath = trimmed || null;
+        this.activeSnapshotFromSetting = false;
       }
       return this.refresh({ forceMode: 'static', snapshotPath: trimmed });
     }
