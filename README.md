@@ -1,6 +1,8 @@
 # mcp-footprint
 
-Protocol-level **MCP (Model Context Protocol)** context footprint analyzer. Discovers local MCP client configs, probes live JSON-RPC 2.0 servers (`stdio`, Streamable HTTP, Legacy HTTP+SSE) or offline snapshots, counts exact BPE tokens (`cl100k_base` / `o200k_base`), flags schema bloat, duplicate tools, and zombie servers/tools, and generates concrete pruning diffs.
+[![mcp-footprint MCP server](https://glama.ai/mcp/servers/a895047059/mcp-footprint/badges/score.svg)](https://glama.ai/mcp/servers/a895047059/mcp-footprint)
+
+Protocol-level **MCP (Model Context Protocol)** context footprint analyzer. Discovers local MCP client configs, probes live JSON-RPC 2.0 servers (`stdio`, Streamable HTTP, Legacy HTTP+SSE) or offline snapshots, counts exact BPE tokens (`cl100k_base` / `o200k_base`), flags schema bloat, duplicate tools, and zombie servers/tools, and generates concrete pruning diffs. Listed on [Glama MCP Servers](https://glama.ai/mcp/servers/a895047059/mcp-footprint) with MCP Inspector snapshot verification.
 
 - **Zero telemetry** — runs 100% locally; never phones home or sends schemas to third parties.
 - **Secret-safe by design** — redacts `env`, `headers`, `bearer_token_env_var`, URL credentials, and secret CLI flags before returning or printing any report.
