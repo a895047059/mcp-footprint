@@ -47,7 +47,7 @@ Inspect your local MCP server configurations (`Claude Code`, `Cursor`, `VS Code`
 
 ## Links
 
-- Source & CLI (`npx mcp-footprint`): https://github.com/a895047059/mcp-footprint
+- Source & CLI (`npx mcp-footprint`): https://github.com/nodebudget/mcp-footprint
 - npm Package: https://www.npmjs.com/package/mcp-footprint
 
 ## License

@@ -7,11 +7,11 @@
   "author": "Yuanqiang Leng",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/a895047059/mcp-footprint.git"
+    "url": "git+https://github.com/nodebudget/mcp-footprint.git"
   },
-  "homepage": "https://github.com/a895047059/mcp-footprint#readme",
+  "homepage": "https://github.com/nodebudget/mcp-footprint#readme",
   "bugs": {
-    "url": "https://github.com/a895047059/mcp-footprint/issues"
+    "url": "https://github.com/nodebudget/mcp-footprint/issues"
   },
   "keywords": [
     "mcp",
